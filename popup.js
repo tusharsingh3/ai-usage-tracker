@@ -219,37 +219,18 @@ function renderClaudeDashboard(usage) {
     const orgResetText = formatResetText(orgResetAt);
     const orgResetStr = orgResetText ? `${orgResetText} left` : '—';
 
-    // Defaults (Session is top, Weekly is left, Org is right)
+    // Default hero card always shows current session usage (Weekly left, Org right)
     topLabel = 'SESSION LIMIT';
     topPct = sessionPct;
     topResetStr = sessionResetText ? `Resets in ${sessionResetText}` : 'Resets in —';
 
-    let leftLabel = 'Weekly';
-    let leftPct = weeklyPct;
-    let leftResetStr = weeklyResetStr;
+    const leftLabel = 'Weekly';
+    const leftPct = weeklyPct;
+    const leftResetStr = weeklyResetStr;
 
-    let rightLabel = orgName;
-    let rightPct = orgPct;
-    let rightResetStr = orgResetStr;
-
-    // Dynamically elevate the highest percentage limit to the top card to match the badge
-    if (weeklyPct > sessionPct && weeklyPct > orgPct) {
-      topLabel = 'WEEKLY USAGE';
-      topPct = weeklyPct;
-      topResetStr = weeklyResetText ? `Resets in ${weeklyResetText}` : 'Resets in —';
-
-      leftLabel = 'Session';
-      leftPct = sessionPct;
-      leftResetStr = sessionResetStr;
-    } else if (orgPct > sessionPct && orgPct > weeklyPct) {
-      topLabel = `${esc(orgName.toUpperCase())} LIMIT`;
-      topPct = orgPct;
-      topResetStr = orgResetText ? `Resets in ${orgResetText}` : 'Resets in —';
-
-      rightLabel = 'Session';
-      rightPct = sessionPct;
-      rightResetStr = sessionResetStr;
-    }
+    const rightLabel = orgName;
+    const rightPct = orgPct;
+    const rightResetStr = orgResetStr;
 
     // Resolve dynamic colors based on percentages
     const leftColor = getColorForPct(leftPct).circle;
