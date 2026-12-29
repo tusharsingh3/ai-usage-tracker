@@ -144,7 +144,28 @@
     </label>
   </div>
 
-  <div class="field" style="margin-top: 20px; display: flex; gap: 8px;">
+  <div class="field" style="margin-top: 16px;">
+    <label style="display: flex; align-items: center; gap: 8px; color: var(--text-color); cursor: pointer; font-size: 13px; margin-bottom: 8px;">
+      <input type="checkbox" id="quiet-hours-enabled">
+      <span>Quiet hours (mute notifications overnight)</span>
+    </label>
+    <div style="display: flex; align-items: center; gap: 8px;">
+      <input type="time" id="quiet-start" value="22:00" style="flex:1; padding:6px 8px; font-size:12px; border:1px solid var(--border-color); border-radius:6px; background:var(--select-bg); color:var(--text-color);">
+      <span style="font-size:11px; color:var(--sub-color);">to</span>
+      <input type="time" id="quiet-end" value="08:00" style="flex:1; padding:6px 8px; font-size:12px; border:1px solid var(--border-color); border-radius:6px; background:var(--select-bg); color:var(--text-color);">
+    </div>
+  </div>
+
+  <div class="field" style="margin-top: 14px;">
+    <button type="button" id="test-notification" style="width:100%; padding:7px 8px; font-size:12px; border:1px solid var(--border-color); border-radius:6px; background:var(--select-bg); color:var(--text-color); cursor:pointer;">Send test notification</button>
+  </div>
+
+  <div class="field" style="margin-top: 16px; display: flex; gap: 8px;">
+    <button type="button" id="export-history-csv" style="flex:1; padding:7px 8px; font-size:12px; border:1px solid var(--border-color); border-radius:6px; background:var(--select-bg); color:var(--text-color); cursor:pointer;">Export history CSV</button>
+    <button type="button" id="clear-history" style="flex:1; padding:7px 8px; font-size:12px; border:1px solid var(--border-color); border-radius:6px; background:var(--select-bg); color:#E24B4A; cursor:pointer;">Clear history</button>
+  </div>
+
+  <div class="field" style="margin-top: 12px; display: flex; gap: 8px;">
     <button type="button" id="export-settings" style="flex:1; padding:7px 8px; font-size:12px; border:1px solid var(--border-color); border-radius:6px; background:var(--select-bg); color:var(--text-color); cursor:pointer;">Export settings</button>
     <button type="button" id="import-settings" style="flex:1; padding:7px 8px; font-size:12px; border:1px solid var(--border-color); border-radius:6px; background:var(--select-bg); color:var(--text-color); cursor:pointer;">Import settings</button>
     <input type="file" id="import-file" accept="application/json" style="display:none">

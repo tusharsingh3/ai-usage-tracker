@@ -13,12 +13,19 @@ const badgeService = document.getElementById('badge-service');
 const badgeMetric = document.getElementById('badge-metric');
 const defaultHero = document.getElementById('default-hero');
 const notifyReset = document.getElementById('notify-reset');
+const quietHoursEnabled = document.getElementById('quiet-hours-enabled');
+const quietStart = document.getElementById('quiet-start');
+const quietEnd = document.getElementById('quiet-end');
+const testNotificationBtn = document.getElementById('test-notification');
+const exportHistoryCsvBtn = document.getElementById('export-history-csv');
+const clearHistoryBtn = document.getElementById('clear-history');
 const exportBtn = document.getElementById('export-settings');
 const importBtn = document.getElementById('import-settings');
 const importFile = document.getElementById('import-file');
 
 const SETTINGS_KEYS = [
   'refreshInterval', 'theme', 'notify50', 'notify80', 'notify100', 'notifyReset',
+  'quietHoursEnabled', 'quietHoursStart', 'quietHoursEnd',
   'showCopilot', 'showChatGPT', 'showCodex', 'badgeService', 'badgeMetric', 'defaultHero',
 ];
 
@@ -47,6 +54,9 @@ chrome.storage.local.get(SETTINGS_KEYS, (data) => {
   notify80.checked = data.notify80 !== false;
   notify100.checked = data.notify100 !== false;
   notifyReset.checked = data.notifyReset === true;
+  quietHoursEnabled.checked = data.quietHoursEnabled === true;
+  quietStart.value = data.quietHoursStart || '22:00';
+  quietEnd.value = data.quietHoursEnd || '08:00';
   showCopilot.checked = data.showCopilot !== false;
   showChatGPT.checked = data.showChatGPT !== false;
   showCodex.checked = data.showCodex !== false;
@@ -92,6 +102,62 @@ badgeMetric.addEventListener('change', () => {
 
 defaultHero.addEventListener('change', () => {
   chrome.storage.local.set({ defaultHero: defaultHero.value }, () => showSaved());
+});
+
+[quietHoursEnabled, quietStart, quietEnd].forEach(el => {
+  el.addEventListener('change', () => {
+    chrome.storage.local.set({
+      quietHoursEnabled: quietHoursEnabled.checked,
+      quietHoursStart: quietStart.value || '22:00',
+      quietHoursEnd: quietEnd.value || '08:00',
+    }, () => showSaved());
+  });
+});
+
+testNotificationBtn.addEventListener('click', () => {
+  chrome.runtime.sendMessage({ type: 'TEST_NOTIFICATION' }, (res) => {
+    showSaved(res?.ok ? 'Test notification sent' : 'Notifications unavailable');
+  });
+});
+
+exportHistoryCsvBtn.addEventListener('click', () => {
+  chrome.storage.local.get(['usageHistory'], ({ usageHistory }) => {
+    const history = usageHistory || {};
+    const rows = ['service,timestamp_ms,iso_time,pct'];
+    for (const [service, entries] of Object.entries(history)) {
+      if (!Array.isArray(entries)) continue;
+      for (const item of entries) {
+        if (!item || !Number.isFinite(item.ts)) continue;
+        rows.push(`${service},${item.ts},${new Date(item.ts).toISOString()},${item.pct ?? ''}`);
+      }
+    }
+    const blob = new Blob([rows.join('\n') + '\n'], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'ai-usage-tracker-history.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+    showSaved(`Exported ${Math.max(0, rows.length - 1)} points`);
+  });
+});
+
+let clearConfirmArmed = false;
+let clearConfirmTimer = null;
+clearHistoryBtn.addEventListener('click', () => {
+  if (!clearConfirmArmed) {
+    clearConfirmArmed = true;
+    clearHistoryBtn.textContent = 'Click again to clear';
+    clearConfirmTimer = setTimeout(() => {
+      clearConfirmArmed = false;
+      clearHistoryBtn.textContent = 'Clear history';
+    }, 3000);
+    return;
+  }
+  clearTimeout(clearConfirmTimer);
+  clearConfirmArmed = false;
+  clearHistoryBtn.textContent = 'Clear history';
+  chrome.storage.local.set({ usageHistory: {} }, () => showSaved('History cleared'));
 });
 
 exportBtn.addEventListener('click', () => {

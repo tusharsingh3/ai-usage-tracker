@@ -927,3 +927,21 @@ chrome.storage.local.get(POPUP_KEYS, (data) => {
   }
   renderUI(data.activeService || 'claude', data.usage, data.copilotUsage, data.showCopilot, data.usageByService, data.showChatGPT, data.showCodex, data);
 });
+
+// Keyboard shortcuts: 1-4 switch service tabs, r refresh active tab, t toggle theme
+document.addEventListener('keydown', (e) => {
+  const tag = e.target?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+  const key = e.key.toLowerCase();
+  if (key === 'r') {
+    document.getElementById('refresh-btn')?.click();
+  } else if (key === 't') {
+    document.getElementById('theme-toggle')?.click();
+  } else if (['1', '2', '3', '4'].includes(key)) {
+    const btns = document.querySelectorAll('.service-btn');
+    const target = btns[Number(key) - 1];
+    if (target) target.click();
+  }
+});
