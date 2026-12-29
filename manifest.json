@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AI Usage Tracker",
-  "version": "1.2",
+  "version": "1.3",
   "description": "Tracks Claude, ChatGPT, Codex, and GitHub Copilot usage — limits, plans, credits, and reset times.",
   "permissions": ["storage", "alarms", "tabs", "notifications"],
   "host_permissions": ["https://claude.ai/*", "https://chatgpt.com/*", "https://github.com/*"],
