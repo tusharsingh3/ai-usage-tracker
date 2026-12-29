@@ -150,7 +150,33 @@ function setupThemeToggle() {
   });
 }
 
-function renderClaudeDashboard(usage) {
+function buildSparklineSvg(points, color) {
+  if (!Array.isArray(points) || points.length < 2) return '';
+  const w = 120;
+  const h = 22;
+  const coords = points.map((p, i) => {
+    const x = (i / (points.length - 1)) * w;
+    const y = h - (Math.max(0, Math.min(100, Number(p.pct || 0))) / 100) * (h - 2) - 1;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(' ');
+  return `<svg width="100%" height="${h}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" style="display:block;margin-top:6px;opacity:0.9">
+    <polyline fill="none" stroke="${color}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" points="${coords}"/>
+  </svg>`;
+}
+
+function formatPaceHint(pct, resetsAt, windowHours) {
+  if (!resetsAt || !windowHours || pct <= 0) return '';
+  const remainingMs = new Date(resetsAt).getTime() - Date.now();
+  const windowMs = windowHours * 3600 * 1000;
+  if (remainingMs <= 0 || remainingMs >= windowMs) return '';
+  const elapsedFraction = (windowMs - remainingMs) / windowMs;
+  if (elapsedFraction < 0.08) return '';
+  const projected = Math.round(pct / elapsedFraction);
+  if (projected > 100) return ` · On pace for ${Math.min(projected, 999)}%`;
+  return '';
+}
+
+function renderClaudeDashboard(usage, options = {}) {
   const root = document.getElementById('root');
 
   if (!usage) {
@@ -219,18 +245,48 @@ function renderClaudeDashboard(usage) {
     const orgResetText = formatResetText(orgResetAt);
     const orgResetStr = orgResetText ? `${orgResetText} left` : '—';
 
-    // Default hero card always shows current session usage (Weekly left, Org right)
+    // Hero card respects settings.defaultHero (default: 'session')
+    const defaultHero = options.defaultHero || 'session';
+    let topResetAt = usage.five_hour?.resets_at;
+    let topWindowHours = 5;
+
     topLabel = 'SESSION LIMIT';
     topPct = sessionPct;
     topResetStr = sessionResetText ? `Resets in ${sessionResetText}` : 'Resets in —';
 
-    const leftLabel = 'Weekly';
-    const leftPct = weeklyPct;
-    const leftResetStr = weeklyResetStr;
+    let leftLabel = 'Weekly';
+    let leftPct = weeklyPct;
+    let leftResetStr = weeklyResetStr;
 
-    const rightLabel = orgName;
-    const rightPct = orgPct;
-    const rightResetStr = orgResetStr;
+    let rightLabel = orgName;
+    let rightPct = orgPct;
+    let rightResetStr = orgResetStr;
+
+    const showWeeklyHero = defaultHero === 'weekly' || (defaultHero === 'highest' && weeklyPct > sessionPct && weeklyPct >= orgPct);
+    const showOrgHero = defaultHero === 'highest' && orgPct > sessionPct && orgPct > weeklyPct;
+
+    if (showWeeklyHero) {
+      topLabel = 'WEEKLY USAGE';
+      topPct = weeklyPct;
+      topResetAt = usage.seven_day?.resets_at;
+      topWindowHours = 24 * 7;
+      topResetStr = weeklyResetText ? `Resets in ${weeklyResetText}` : 'Resets in —';
+
+      leftLabel = 'Session';
+      leftPct = sessionPct;
+      leftResetStr = sessionResetStr;
+    } else if (showOrgHero) {
+      topLabel = `${esc(orgName.toUpperCase())} LIMIT`;
+      topPct = orgPct;
+      topResetAt = orgResetAt;
+      topWindowHours = 24 * 7;
+      topResetStr = orgResetText ? `Resets in ${orgResetText}` : 'Resets in —';
+
+      rightLabel = 'Session';
+      rightPct = sessionPct;
+      rightResetStr = sessionResetStr;
+    }
+    topResetStr += formatPaceHint(topPct, topResetAt, topWindowHours);
 
     // Resolve dynamic colors based on percentages
     const leftColor = getColorForPct(leftPct).circle;
@@ -393,6 +449,8 @@ function renderClaudeDashboard(usage) {
 
   const planBadgeClass = `plan-${planType.toLowerCase()}`;
   const topColor = getColorForPct(topPct);
+  const sparklineHtml = buildSparklineSvg(options.history, topColor.circle);
+  const updatedStr = ts ? `Updated ${timeAgo(ts)}` : '';
 
   root.innerHTML = `
     <div class="app-container">
@@ -404,7 +462,7 @@ function renderClaudeDashboard(usage) {
         </button>
       </div>
 
-      <!-- Top Usage Card (Highest Limit) -->
+      <!-- Top Usage Card -->
       <div class="bento-card">
         <span class="card-label">${topLabel}</span>
         <span class="weekly-value" style="color: ${topColor.circle}">${topPct}%</span>
@@ -412,6 +470,7 @@ function renderClaudeDashboard(usage) {
           <div class="progress-bar-fill" style="width: ${topPct}%; background: ${topColor.bar};"></div>
         </div>
         <span class="reset-text">${topResetStr}</span>
+        ${sparklineHtml}
       </div>
 
       <!-- Dynamic Grid Rows (Session & Org Specific Quota) -->
@@ -448,6 +507,7 @@ function renderClaudeDashboard(usage) {
       <!-- Footer Info -->
       <div class="footer-row">
         <button class="footer-link" id="settings-btn" type="button">Settings</button>
+        ${updatedStr ? `<span title="Last refreshed">${updatedStr}</span>` : ''}
         <a class="footer-link" href="https://claude.ai" target="_blank">Open Claude →</a>
       </div>
     </div>`;
@@ -796,7 +856,7 @@ function renderOpenAIDashboard(service, data) {
   document.getElementById('refresh-btn').addEventListener('click', () => triggerOpenAIRefresh(service));
 }
 
-function renderUI(activeService, usage, copilotUsage, showCopilot, usageByService = {}, showChatGPT = true, showCodex = true) {
+function renderUI(activeService, usage, copilotUsage, showCopilot, usageByService = {}, showChatGPT = true, showCodex = true, extra = {}) {
   const copilotEnabled = showCopilot !== false;
   const chatgptEnabled = showChatGPT !== false;
   const codexEnabled = showCodex !== false;
@@ -817,7 +877,10 @@ function renderUI(activeService, usage, copilotUsage, showCopilot, usageByServic
   } else if (svc === 'chatgpt' || svc === 'codex') {
     renderOpenAIDashboard(svc, services[svc]);
   } else {
-    renderClaudeDashboard(services.claude);
+    renderClaudeDashboard(services.claude, {
+      defaultHero: extra.defaultHero || 'session',
+      history: extra.usageHistory?.claude || [],
+    });
   }
 
   // Insert toggle switch into placeholder (both dashboards render one)
@@ -841,24 +904,26 @@ function renderUI(activeService, usage, copilotUsage, showCopilot, usageByServic
 }
 
 let _renderTimer = null;
+const POPUP_KEYS = ['usage', 'copilotUsage', 'usageByService', 'activeService', 'theme', 'showCopilot', 'showChatGPT', 'showCodex', 'defaultHero', 'usageHistory'];
+
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
-  if (changes.usage || changes.copilotUsage || changes.usageByService || changes.activeService || changes.showCopilot || changes.showChatGPT || changes.showCodex) {
+  if (changes.usage || changes.copilotUsage || changes.usageByService || changes.activeService || changes.showCopilot || changes.showChatGPT || changes.showCodex || changes.defaultHero || changes.usageHistory) {
     clearTimeout(_renderTimer);
     _renderTimer = setTimeout(() => {
-      chrome.storage.local.get(['usage', 'copilotUsage', 'usageByService', 'activeService', 'showCopilot', 'showChatGPT', 'showCodex'], (data) => {
-        renderUI(data.activeService || 'claude', data.usage, data.copilotUsage, data.showCopilot, data.usageByService, data.showChatGPT, data.showCodex);
+      chrome.storage.local.get(POPUP_KEYS, (data) => {
+        renderUI(data.activeService || 'claude', data.usage, data.copilotUsage, data.showCopilot, data.usageByService, data.showChatGPT, data.showCodex, data);
       });
     }, 150);
   }
 });
 
 // Initial draw
-chrome.storage.local.get(['usage', 'copilotUsage', 'usageByService', 'activeService', 'theme', 'showCopilot', 'showChatGPT', 'showCodex'], (data) => {
+chrome.storage.local.get(POPUP_KEYS, (data) => {
   if (data.theme === 'light') {
     document.body.classList.add('light-theme');
   } else {
     document.body.classList.remove('light-theme');
   }
-  renderUI(data.activeService || 'claude', data.usage, data.copilotUsage, data.showCopilot, data.usageByService, data.showChatGPT, data.showCodex);
+  renderUI(data.activeService || 'claude', data.usage, data.copilotUsage, data.showCopilot, data.usageByService, data.showChatGPT, data.showCodex, data);
 });

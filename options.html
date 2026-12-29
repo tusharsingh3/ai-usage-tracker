@@ -108,7 +108,7 @@
   </div>
 
   <div class="field" style="margin-top: 20px;">
-    <label for="badge-service">Toolbar badge</label>
+    <label for="badge-service">Toolbar badge service</label>
     <select id="badge-service">
       <option value="highest">Highest enabled usage</option>
       <option value="active">Active popup tab</option>
@@ -117,6 +117,37 @@
       <option value="codex">Codex</option>
       <option value="copilot">GitHub Copilot</option>
     </select>
+  </div>
+
+  <div class="field">
+    <label for="badge-metric">Toolbar badge metric</label>
+    <select id="badge-metric">
+      <option value="highest">Highest limit</option>
+      <option value="session">Session limit only</option>
+      <option value="weekly">Weekly limit only</option>
+    </select>
+  </div>
+
+  <div class="field">
+    <label for="default-hero">Default Claude hero card</label>
+    <select id="default-hero">
+      <option value="session">Session limit (default)</option>
+      <option value="weekly">Weekly limit</option>
+      <option value="highest">Highest limit</option>
+    </select>
+  </div>
+
+  <div class="field">
+    <label style="display: flex; align-items: center; gap: 8px; color: var(--text-color); cursor: pointer; font-size: 13px; margin-bottom: 0;">
+      <input type="checkbox" id="notify-reset">
+      <span>Notify when a limit resets back to low usage</span>
+    </label>
+  </div>
+
+  <div class="field" style="margin-top: 20px; display: flex; gap: 8px;">
+    <button type="button" id="export-settings" style="flex:1; padding:7px 8px; font-size:12px; border:1px solid var(--border-color); border-radius:6px; background:var(--select-bg); color:var(--text-color); cursor:pointer;">Export settings</button>
+    <button type="button" id="import-settings" style="flex:1; padding:7px 8px; font-size:12px; border:1px solid var(--border-color); border-radius:6px; background:var(--select-bg); color:var(--text-color); cursor:pointer;">Import settings</button>
+    <input type="file" id="import-file" accept="application/json" style="display:none">
   </div>
 
   <div class="saved" id="saved">Saved</div>

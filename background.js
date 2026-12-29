@@ -68,25 +68,31 @@ function getLimitEntries(service, payload) {
   return [];
 }
 
-function getServicePct(service, payload) {
-  const values = getLimitEntries(service, payload)
+function getServicePct(service, payload, badgeMetric = 'highest') {
+  const entries = getLimitEntries(service, payload);
+  if (badgeMetric === 'session' || badgeMetric === 'weekly') {
+    const match = entries.find(([label]) => String(label).toLowerCase().includes(badgeMetric));
+    if (match && Number.isFinite(Number(match[1]))) return Number(match[1]);
+  }
+  const values = entries
     .map(([, pct]) => Number(pct))
     .filter(Number.isFinite);
   return values.length ? Math.max(...values) : null;
 }
 
 function updateBadge() {
-  chrome.storage.local.get(['badgeService', 'activeService', 'showChatGPT', 'showCodex', 'showCopilot'], settings => {
+  chrome.storage.local.get(['badgeService', 'badgeMetric', 'activeService', 'showChatGPT', 'showCodex', 'showCopilot'], settings => {
     const enabled = ['claude'];
     if (settings.showChatGPT !== false) enabled.push('chatgpt');
     if (settings.showCodex !== false) enabled.push('codex');
     if (settings.showCopilot !== false) enabled.push('copilot');
 
+    const badgeMetric = settings.badgeMetric || 'highest';
     const labels = { claude: 'Claude', chatgpt: 'ChatGPT', codex: 'Codex', copilot: 'Copilot' };
     const candidates = enabled.map(service => ({
       service,
       payload: usageByService[service],
-      pct: getServicePct(service, usageByService[service]),
+      pct: getServicePct(service, usageByService[service], badgeMetric),
     }));
 
     const tooltip = candidates.map(({ service, payload, pct }) => {
@@ -121,7 +127,7 @@ function updateBadge() {
 function maybeNotify(service, payload) {
   const entries = getLimitEntries(service, payload);
   if (!entries.length) return;
-  chrome.storage.local.get(['notificationState', 'notify50', 'notify80', 'notify100'], data => {
+  chrome.storage.local.get(['notificationState', 'notify50', 'notify80', 'notify100', 'notifyReset'], data => {
     const state = data.notificationState || {};
     state[service] ||= {};
     const labels = { claude: 'Claude', chatgpt: 'ChatGPT', codex: 'Codex', copilot: 'Copilot' };
@@ -131,8 +137,17 @@ function maybeNotify(service, payload) {
       const pct = Math.round(Number(rawPct));
       if (!Number.isFinite(pct)) continue;
       const key = String(label).toLowerCase().replace(/[^a-z0-9]+/g, '-');
-      state[service][key] ||= { p50: false, p80: false, p100: false };
+      state[service][key] ||= { p50: false, p80: false, p100: false, lastPct: pct };
       const limitState = state[service][key];
+      const prevPct = Number.isFinite(limitState.lastPct) ? limitState.lastPct : pct;
+      if (data.notifyReset === true && prevPct >= 20 && pct <= 5) {
+        chrome.notifications.create(`${service}-${key}-reset-${Date.now()}`, {
+          type: 'basic', iconUrl: 'icons/icon48.png',
+          title: `${labels[service]} ${label} reset`,
+          message: `${label} usage reset from ${prevPct}% to ${pct}%.`,
+        });
+      }
+      limitState.lastPct = pct;
       for (const threshold of [50, 80, 100]) {
         const flag = `p${threshold}`;
         if (pct >= threshold && !limitState[flag]) {
@@ -284,6 +299,22 @@ async function fetchClaudeUsage() {
   }
 }
 
+const MAX_HISTORY_POINTS = 36;
+
+function recordUsageHistory(service, payload) {
+  const sessionPct = getServicePct(service, payload, 'session');
+  const highestPct = getServicePct(service, payload, 'highest');
+  const pct = sessionPct ?? highestPct;
+  if (!Number.isFinite(pct)) return;
+  chrome.storage.local.get(['usageHistory'], ({ usageHistory }) => {
+    const history = usageHistory || {};
+    const list = Array.isArray(history[service]) ? history[service] : [];
+    list.push({ ts: Date.now(), pct: Math.round(pct) });
+    history[service] = list.slice(-MAX_HISTORY_POINTS);
+    chrome.storage.local.set({ usageHistory: history });
+  });
+}
+
 function handleServiceUsageUpdate(service, payload) {
   if (!Object.prototype.hasOwnProperty.call(usageByService, service) || !payload) return;
   usageByService[service] = payload;
@@ -291,6 +322,7 @@ function handleServiceUsageUpdate(service, payload) {
   if (service === 'claude') legacy.usage = payload;
   if (service === 'copilot') legacy.copilotUsage = payload;
   chrome.storage.local.set({ usageByService, ...legacy });
+  recordUsageHistory(service, payload);
   updateBadge();
   maybeNotify(service, payload);
 }
@@ -388,7 +420,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
       applyRefreshAlarm(changes.refreshInterval.newValue || DEFAULT_REFRESH_MINUTES);
     }
   }
-  if (changes.badgeService || changes.activeService || changes.showChatGPT || changes.showCodex || changes.showCopilot) updateBadge();
+  if (changes.badgeService || changes.badgeMetric || changes.activeService || changes.showChatGPT || changes.showCodex || changes.showCopilot) updateBadge();
 });
 
 restoreFromStorage();
