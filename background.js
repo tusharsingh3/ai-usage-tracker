@@ -124,49 +124,68 @@ function updateBadge() {
   });
 }
 
+function parseMinutesOfDay(hhmm, fallback) {
+  if (typeof hhmm !== 'string' || !/^\d{2}:\d{2}$/.test(hhmm)) return fallback;
+  const [h, m] = hhmm.split(':').map(Number);
+  if (h < 0 || h > 23 || m < 0 || m > 59) return fallback;
+  return h * 60 + m;
+}
+
+function isWithinQuietHours(startStr, endStr, now = new Date()) {
+  const start = parseMinutesOfDay(startStr, 22 * 60);
+  const end = parseMinutesOfDay(endStr, 8 * 60);
+  if (start === end) return false;
+  const cur = now.getHours() * 60 + now.getMinutes();
+  return start < end ? (cur >= start && cur < end) : (cur >= start || cur < end);
+}
+
 function maybeNotify(service, payload) {
   const entries = getLimitEntries(service, payload);
   if (!entries.length) return;
-  chrome.storage.local.get(['notificationState', 'notify50', 'notify80', 'notify100', 'notifyReset'], data => {
-    const state = data.notificationState || {};
-    state[service] ||= {};
-    const labels = { claude: 'Claude', chatgpt: 'ChatGPT', codex: 'Codex', copilot: 'Copilot' };
-    const enabled = { 50: data.notify50 !== false, 80: data.notify80 !== false, 100: data.notify100 !== false };
+  chrome.storage.local.get(
+    ['notificationState', 'notify50', 'notify80', 'notify100', 'notifyReset', 'quietHoursEnabled', 'quietHoursStart', 'quietHoursEnd'],
+    data => {
+      const state = data.notificationState || {};
+      state[service] ||= {};
+      const labels = { claude: 'Claude', chatgpt: 'ChatGPT', codex: 'Codex', copilot: 'Copilot' };
+      const enabled = { 50: data.notify50 !== false, 80: data.notify80 !== false, 100: data.notify100 !== false };
+      const muted = data.quietHoursEnabled === true && isWithinQuietHours(data.quietHoursStart, data.quietHoursEnd);
 
-    for (const [label, rawPct, resetsAt] of entries) {
-      const pct = Math.round(Number(rawPct));
-      if (!Number.isFinite(pct)) continue;
-      const key = String(label).toLowerCase().replace(/[^a-z0-9]+/g, '-');
-      state[service][key] ||= { p50: false, p80: false, p100: false, lastPct: pct };
-      const limitState = state[service][key];
-      const prevPct = Number.isFinite(limitState.lastPct) ? limitState.lastPct : pct;
-      if (data.notifyReset === true && prevPct >= 20 && pct <= 5) {
-        chrome.notifications.create(`${service}-${key}-reset-${Date.now()}`, {
-          type: 'basic', iconUrl: 'icons/icon48.png',
-          title: `${labels[service]} ${label} reset`,
-          message: `${label} usage reset from ${prevPct}% to ${pct}%.`,
-        });
-      }
-      limitState.lastPct = pct;
-      for (const threshold of [50, 80, 100]) {
-        const flag = `p${threshold}`;
-        if (pct >= threshold && !limitState[flag]) {
-          if (enabled[threshold]) {
-            const resetText = formatToolbarTime(resetsAt);
-            chrome.notifications.create(`${service}-${key}-${threshold}`, {
-              type: 'basic', iconUrl: 'icons/icon48.png',
-              title: `${labels[service]} ${label}: ${threshold}% crossed`,
-              message: `${label} usage is at ${pct}%.${resetText ? ` Resets in ${resetText}.` : ''}`,
-            });
+      for (const [label, rawPct, resetsAt] of entries) {
+        const pct = Math.round(Number(rawPct));
+        if (!Number.isFinite(pct)) continue;
+        const key = String(label).toLowerCase().replace(/[^a-z0-9]+/g, '-');
+        state[service][key] ||= { p50: false, p80: false, p100: false, lastPct: pct };
+        const limitState = state[service][key];
+        const prevPct = Number.isFinite(limitState.lastPct) ? limitState.lastPct : pct;
+        if (!muted && data.notifyReset === true && prevPct >= 20 && pct <= 5) {
+          chrome.notifications.create(`${service}-${key}-reset-${Date.now()}`, {
+            type: 'basic', iconUrl: 'icons/icon48.png',
+            title: `${labels[service]} ${label} reset`,
+            message: `${label} usage reset from ${prevPct}% to ${pct}%.`,
+          });
+        }
+        limitState.lastPct = pct;
+        for (const threshold of [50, 80, 100]) {
+          const flag = `p${threshold}`;
+          if (pct >= threshold && !limitState[flag]) {
+            if (!muted && enabled[threshold]) {
+              const resetText = formatToolbarTime(resetsAt);
+              chrome.notifications.create(`${service}-${key}-${threshold}`, {
+                type: 'basic', iconUrl: 'icons/icon48.png',
+                title: `${labels[service]} ${label}: ${threshold}% crossed`,
+                message: `${label} usage is at ${pct}%.${resetText ? ` Resets in ${resetText}.` : ''}`,
+              });
+            }
+            limitState[flag] = true;
+          } else if (pct < threshold) {
+            limitState[flag] = false;
           }
-          limitState[flag] = true;
-        } else if (pct < threshold) {
-          limitState[flag] = false;
         }
       }
+      chrome.storage.local.set({ notificationState: state });
     }
-    chrome.storage.local.set({ notificationState: state });
-  });
+  );
 }
 
 function applyRefreshAlarm(minutes) {
@@ -372,6 +391,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'TRIGGER_SERVICE_REFRESH') {
     refreshService(msg.service).then(sendResponse).catch(error => sendResponse({ success: false, error: String(error) }));
     return true;
+  }
+  if (msg.type === 'TEST_NOTIFICATION') {
+    chrome.notifications.create(`ai-usage-tracker-test-${Date.now()}`, {
+      type: 'basic',
+      iconUrl: 'icons/icon48.png',
+      title: 'AI Usage Tracker — Test Notification',
+      message: 'Quota alerts are working and ready.',
+    });
+    sendResponse({ ok: true });
+    return false;
   }
   return undefined;
 });
