@@ -1,287 +1,252 @@
-// content_github.js — scrapes GitHub Copilot data from github.com/settings/* pages
+// content_github.js — scrapes GitHub Copilot plan/credit/seat data strictly
+// from /settings/billing* and /settings/copilot* routes with deduplication
+// and clean lifecycle teardown.
 
-// Plan name patterns — most specific first
-const PLAN_PATTERNS = [
-  { re: /copilot\s+enterprise/i,          type: 'Enterprise' },
-  { re: /copilot\s+for\s+enterprise/i,    type: 'Enterprise' },
-  { re: /copilot\s+business/i,            type: 'Business'   },
-  { re: /copilot\s+for\s+business/i,      type: 'Business'   },
-  { re: /copilot\s+pro/i,                 type: 'Pro'        },
-  { re: /copilot\s+individual/i,          type: 'Individual' },
-  { re: /copilot\s+for\s+individuals?/i,  type: 'Individual' },
-  { re: /github\s+copilot\s+free/i,       type: 'Free'       },
-  { re: /copilot\s+free/i,                type: 'Free'       },
-];
+(() => {
+  'use strict';
 
-const BILLING_CONTEXT_RE = /(?:billing|renews?|next\s+payment|current\s+period|resets?\s+on|cycle\s+ends?|paid\s+through)/i;
-const DATE_PATTERN = /\b(\d{4}-\d{2}-\d{2}|\w+\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+\w+\s+\d{4})\b/;
+  const { canonicalFingerprint, toFinitePct } = globalThis.AIUsageShared;
 
-let lastSent = null;
-let lastApiFetchTime = 0;
-const API_COOLDOWN_MS = 30000;
+  const PLAN_PATTERNS = [
+    { re: /\bcopilot\s+enterprise\b/i, type: 'Enterprise' },
+    { re: /\bcopilot\s+for\s+enterprise\b/i, type: 'Enterprise' },
+    { re: /\bcopilot\s+business\b/i, type: 'Business' },
+    { re: /\bcopilot\s+for\s+business\b/i, type: 'Business' },
+    { re: /\bcopilot\s+pro\+/i, type: 'Pro+' },
+    { re: /\bcopilot\s+pro\b/i, type: 'Pro' },
+    { re: /\bcopilot\s+individual\b/i, type: 'Individual' },
+    { re: /\bcopilot\s+for\s+individuals?\b/i, type: 'Individual' },
+    { re: /\bgithub\s+copilot\s+free\b/i, type: 'Free' },
+    { re: /\bcopilot\s+free\b/i, type: 'Free' },
+  ];
 
-function stripCommas(s) {
-  return Number(String(s).replace(/,/g, ''));
-}
+  const UPSELL_RE = /\b(try|upgrade\s+to|start\s+(?:a\s+)?free\s+trial|learn\s+more\s+about)\b/i;
+  const BILLING_CONTEXT_RE = /(?:billing|renews?|next\s+payment|current\s+period|resets?\s+on|cycle\s+ends?|paid\s+through)/i;
+  const DATE_PATTERN = /\b(\d{4}-\d{2}-\d{2}|[A-Z][a-z]{2,8}\.?\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+[A-Z][a-z]{2,8}\.?\s+\d{4})\b/;
 
-// Try GitHub's REST API endpoints (session cookies are sent automatically)
-async function fetchCopilotFromAPI() {
-  // Primary: /user/copilot — available since 2024, returns plan info
-  try {
-    const r = await fetch('https://api.github.com/user/copilot', {
-      credentials: 'include',
-      headers: {
-        'Accept': 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
+  const SCRAPE_COOLDOWN_MS = 10_000;
+  let lastSent = null;
+  let lastSentFingerprint = '';
+  let lastScrapeTime = 0;
+
+  function isCopilotSettingsRoute() {
+    const path = window.location.pathname || '';
+    return path.startsWith('/settings/billing') || path.startsWith('/settings/copilot');
+  }
+
+  function stripCommas(s) {
+    const n = Number(String(s).replace(/,/g, ''));
+    return Number.isFinite(n) ? n : NaN;
+  }
+
+  function getScopedRoot() {
+    return document.querySelector('main, [role="main"], #settings-frame') || document.body;
+  }
+
+  function detectPlan(root) {
+    const els = root.querySelectorAll(
+      'h1,h2,h3,h4,[data-testid*="plan"],[data-testid*="copilot"],[class*="plan"],[class*="tier"],[class*="subscription"]'
+    );
+    for (const el of els) {
+      const text = (el.textContent || '').trim();
+      if (!text || text.length > 160 || UPSELL_RE.test(text)) continue;
+      for (const { re, type } of PLAN_PATTERNS) {
+        if (re.test(text)) return type;
       }
-    });
-    if (r.ok) return { source: 'user_copilot', data: await r.json() };
-    if (r.status === 401 || r.status === 403) lastApiFetchTime = 0;
-  } catch (_) {}
-
-  return null;
-}
-
-function parsePlanFromAPI(result) {
-  if (!result) return null;
-  const { source, data } = result;
-  if (!data) return null;
-
-  let type = null;
-  let startDate = null;
-  let endDate = null;
-
-  if (source === 'user_copilot') {
-    // Response shape: { skus, assignee, plan_type, ... }
-    const raw = (data.plan_type || data.subscription_type || '').toLowerCase();
-    if (raw.includes('enterprise'))          type = 'Enterprise';
-    else if (raw.includes('business'))       type = 'Business';
-    else if (raw.includes('individual') || raw.includes('for_individuals')) type = 'Individual';
-    else if (raw.includes('free'))           type = 'Free';
-    else if (raw)                            type = 'Individual'; // unknown paid → assume Individual
-    startDate = data.created_at || null;
-    endDate   = data.next_billing_date || data.billing_cycle_end || null;
-  }
-
-  return type ? { type, startDate, endDate } : null;
-}
-
-function detectPlan() {
-  const bodyText = document.body.innerText || '';
-
-  // Full plan name patterns in body text
-  for (const { re, type } of PLAN_PATTERNS) {
-    if (re.test(bodyText)) return type;
-  }
-
-  // Check badges, headings, subscription-related elements
-  const els = document.querySelectorAll(
-    'h1,h2,h3,h4,h5,[class*="plan"],[class*="tier"],[class*="badge"],[class*="label"],[class*="subscription"],[data-testid]'
-  );
-  for (const el of els) {
-    const t = el.textContent || '';
-    for (const { re, type } of PLAN_PATTERNS) {
-      if (re.test(t)) return type;
     }
+    return null;
   }
 
-  // Copilot present but no full plan name matched — don't guess from sidebar nav keywords
-  return null;
-}
-
-function detectBillingDates() {
-  let startDate = null;
-  let endDate   = null;
-
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  let node;
-  const billingNodes = [];
-  while ((node = walker.nextNode())) {
-    const txt = node.textContent || '';
-    if (BILLING_CONTEXT_RE.test(txt)) billingNodes.push(txt);
+  function parseIsoDate(raw) {
+    const d = new Date(raw);
+    if (Number.isNaN(d.getTime())) return null;
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}`;
   }
 
-  const dates = [];
-  for (const txt of billingNodes) {
-    const m = txt.match(DATE_PATTERN);
-    if (m) dates.push(m[1]);
-  }
+  function detectBillingDates(root) {
+    let startDate = null;
+    let endDate = null;
 
-  if (dates.length >= 2) {
-    try { startDate = new Date(dates[0]).toISOString().slice(0, 10); } catch (_) {}
-    try { endDate   = new Date(dates[dates.length - 1]).toISOString().slice(0, 10); } catch (_) {}
-  } else if (dates.length === 1) {
-    try { endDate = new Date(dates[0]).toISOString().slice(0, 10); } catch (_) {}
-  }
-
-  return { startDate, endDate };
-}
-
-function detectPct() {
-  // Strategy 1: aria progress bars
-  for (const bar of document.querySelectorAll('[role="progressbar"],[aria-valuenow]')) {
-    const now = parseFloat(bar.getAttribute('aria-valuenow'));
-    const max = parseFloat(bar.getAttribute('aria-valuemax') || '100');
-    if (!isNaN(now) && max > 0) return Math.min(100, Math.round((now / max) * 100));
-  }
-
-  // Strategy 2: "X of Y" count pattern
-  const m = (document.body.innerText || '').match(
-    /(\d[\d,]*)\s+of\s+(\d[\d,]*)\s*(?:completions?|chat\s+messages?|requests?|prompts?|uses?)?/i
-  );
-  if (m) {
-    const used = stripCommas(m[1]), total = stripCommas(m[2]);
-    if (total > 0) return Math.min(100, Math.round((used / total) * 100));
-  }
-
-  // Strategy 3: inline style width % on bar elements
-  for (const el of document.querySelectorAll('[class*="progress"],[class*="meter"],[class*="bar"]')) {
-    const w = el.style.width;
-    if (w && w.endsWith('%')) {
-      const pct = parseFloat(w);
-      if (!isNaN(pct) && pct >= 0 && pct <= 100) return Math.round(pct);
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node;
+    const dates = [];
+    while ((node = walker.nextNode())) {
+      const txt = (node.textContent || '').trim();
+      if (!txt || txt.length > 220 || !BILLING_CONTEXT_RE.test(txt)) continue;
+      const m = txt.match(DATE_PATTERN);
+      if (m) {
+        const iso = parseIsoDate(m[1]);
+        if (iso) dates.push(iso);
+      }
     }
+
+    if (dates.length >= 2) {
+      startDate = dates[0];
+      endDate = dates[dates.length - 1];
+    } else if (dates.length === 1) {
+      endDate = dates[0];
+    }
+    return { startDate, endDate };
   }
 
-  return null;
-}
+  function detectPct(root) {
+    for (const bar of root.querySelectorAll('[data-testid*="copilot" i] [role="progressbar"], [aria-label*="copilot" i][role="progressbar"], [aria-label*="credit" i][role="progressbar"]')) {
+      const now = parseFloat(bar.getAttribute('aria-valuenow'));
+      const max = parseFloat(bar.getAttribute('aria-valuemax') || '100');
+      if (Number.isFinite(now) && Number.isFinite(max) && max > 0) {
+        return Math.max(0, Math.min(100, Math.round((now / max) * 100)));
+      }
+    }
+    return null;
+  }
 
-function detectSeats() {
-  const t = document.body.innerText || '';
-  let m;
-  if ((m = t.match(/(\d[\d,]*)\s*\/\s*(\d[\d,]*)\s*seats?/i))) return { used: stripCommas(m[1]), total: stripCommas(m[2]) };
-  if ((m = t.match(/(\d[\d,]*)\s+of\s+(\d[\d,]*)\s*seats?/i)))  return { used: stripCommas(m[1]), total: stripCommas(m[2]) };
-  if ((m = t.match(/(\d[\d,]*)\s*seats?\s+(?:used|active)/i)))   return { used: stripCommas(m[1]), total: null };
-  return null;
-}
+  function detectSeats(root) {
+    const t = root.innerText || '';
+    let m;
+    if ((m = t.match(/(\d[\d,]*)\s*\/\s*(\d[\d,]*)\s*seats?/i))) {
+      const used = stripCommas(m[1]);
+      const total = stripCommas(m[2]);
+      if (Number.isFinite(used) && Number.isFinite(total)) return { used, total };
+    }
+    if ((m = t.match(/(\d[\d,]*)\s+of\s+(\d[\d,]*)\s*seats?/i))) {
+      const used = stripCommas(m[1]);
+      const total = stripCommas(m[2]);
+      if (Number.isFinite(used) && Number.isFinite(total)) return { used, total };
+    }
+    if ((m = t.match(/(\d[\d,]*)\s*seats?\s+(?:used|active)/i))) {
+      const used = stripCommas(m[1]);
+      if (Number.isFinite(used)) return { used, total: null };
+    }
+    return null;
+  }
 
-function detectAiCredits() {
-  const bodyText = document.body.innerText || '';
+  function detectAiCredits(root) {
+    const text = root.innerText || '';
+    const m = text.match(/(\d[\d,]*)\s*\/\s*(\d[\d,]*)\s+AI\s+credits/i)
+      || text.match(/(\d[\d,]*)\s+of\s+(\d[\d,]*)\s+AI\s+credits/i);
+    if (!m) return null;
 
-  // "1,480 / 1,500 AI credits" or "1480 of 1500 AI credits"
-  let m = bodyText.match(/(\d[\d,]*)\s*\/\s*(\d[\d,]*)\s+AI\s+credits/i)
-         || bodyText.match(/(\d[\d,]*)\s+of\s+(\d[\d,]*)\s+AI\s+credits/i);
-  if (!m) return null;
+    const used = stripCommas(m[1]);
+    const total = stripCommas(m[2]);
+    if (!Number.isFinite(used) || !Number.isFinite(total) || total <= 0) return null;
 
-  const used  = stripCommas(m[1]);
-  const total = stripCommas(m[2]);
-  if (total <= 0) return null;
+    const resetMatch = text.match(/resets?\s+in\s+\d+\s+days?\s+on\s+([A-Za-z]+\.?\s+\d{1,2},?\s+\d{4})/i);
+    const resetText = resetMatch ? `Resets on ${resetMatch[1]}` : null;
+    return { used, total, resetText };
+  }
 
-  // "Resets in 15 days on Jul 1, 2026"
-  const resetMatch = bodyText.match(/resets?\s+in\s+\d+\s+days?\s+on\s+([A-Za-z]+\.?\s+\d{1,2},?\s+\d{4})/i);
-  const resetText = resetMatch ? `Resets on ${resetMatch[1]}` : null;
+  function detectSpend(root) {
+    if (!window.location.pathname.startsWith('/settings/billing')) return null;
 
-  return { used, total, resetText };
-}
-
-// Extract billing spend from github.com/settings/billing/* pages.
-// Looks for "Current metered usage" card first, then any non-zero $ amount.
-function detectSpend() {
-  if (!/settings\/billing/i.test(window.location.href)) return null;
-
-  // Strategy 1: find the "Current metered usage" card and read its dollar value
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  let node;
-  while ((node = walker.nextNode())) {
-    if (/current\s+metered\s+usage/i.test(node.textContent)) {
-      // Dollar amount is typically in a sibling/nearby element — check the card container
-      const card = node.parentElement?.closest('div,section,article') || node.parentElement;
-      if (card) {
-        const m = (card.innerText || card.textContent || '').match(/\$\s*([\d,]+\.?\d*)/);
-        if (m) {
-          const val = stripCommas(m[1]);
-          if (val >= 0 && val < 100000) return { amount: parseFloat(val.toFixed(2)), currency: 'USD' };
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (/current\s+metered\s+usage/i.test(node.textContent || '')) {
+        const card = node.parentElement?.closest('div,section,article') || node.parentElement;
+        if (card) {
+          const m = (card.innerText || card.textContent || '').match(/\$\s*([\d,]+\.?\d*)/);
+          if (m) {
+            const val = stripCommas(m[1]);
+            if (Number.isFinite(val) && val >= 0 && val < 100000) {
+              return { amount: parseFloat(val.toFixed(2)), currency: 'USD' };
+            }
+          }
         }
       }
     }
+    return null;
   }
 
-  return null;
-}
+  async function extractUsage(force = false) {
+    if (!isCopilotSettingsRoute()) return lastSent;
 
-async function extractUsage(force = false) {
-  const now = Date.now();
-  let planFromAPI = null;
+    const now = Date.now();
+    if (!force && now - lastScrapeTime < SCRAPE_COOLDOWN_MS) return lastSent;
+    lastScrapeTime = now;
 
-  if (force || now - lastApiFetchTime > API_COOLDOWN_MS) {
-    lastApiFetchTime = now;
-    planFromAPI = parsePlanFromAPI(await fetchCopilotFromAPI());
+    const root = getScopedRoot();
+    if (!root) return null;
+
+    const planFromDOM = detectPlan(root);
+    const { startDate, endDate } = detectBillingDates(root);
+    const domPct = detectPct(root);
+    const seats = detectSeats(root);
+    const spend = detectSpend(root);
+    const aiCredits = detectAiCredits(root);
+
+    const hasMeaningfulData = Boolean(planFromDOM || domPct != null || seats || spend || aiCredits);
+    if (!hasMeaningfulData) return null;
+
+    const plan = { type: planFromDOM || 'Free', startDate, endDate };
+    const PLAN_COSTS = { Pro: 10, 'Pro+': 39, Individual: 10, Business: 19, Enterprise: 39, Free: 0 };
+    const subscriptionCost = PLAN_COSTS[plan.type] ?? 0;
+
+    // Only compute percentage from real quota/credit counts or aria progressbars.
+    // Never divide metered overage spend by base seat subscription cost.
+    const creditPct = (aiCredits && toFinitePct(aiCredits.total) > 0)
+      ? Math.min(100, Math.round((aiCredits.used / aiCredits.total) * 100))
+      : null;
+    const pct = creditPct ?? domPct ?? null;
+
+    const payload = {
+      source: 'github-dom',
+      pct,
+      subscriptionCost,
+      plan,
+      seats,
+      spend,
+      aiCredits,
+      ts: now,
+    };
+
+    const fp = canonicalFingerprint(payload);
+    if (fp && fp !== lastSentFingerprint) {
+      lastSentFingerprint = fp;
+      lastSent = payload;
+      chrome.runtime.sendMessage({ type: 'COPILOT_USAGE_UPDATE', payload }).catch(() => {});
+    }
+    return payload;
   }
 
-  const planFromDOM              = detectPlan();
-  const { startDate, endDate }   = detectBillingDates();
-  const pct                      = detectPct();
-  const seats                    = detectSeats();
-  const spend                    = detectSpend();
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!msg || typeof msg !== 'object' || sender?.id !== chrome.runtime.id) return undefined;
+    if (msg.type === 'REQUEST_COPILOT_REFRESH') {
+      extractUsage(true)
+        .then((payload) => sendResponse({ success: Boolean(payload), payload }))
+        .catch((err) => sendResponse({ success: false, error: String(err) }));
+      return true;
+    }
+    return undefined;
+  });
 
-  // API plan wins; fall back to DOM; merge dates from DOM when API has none
-  const plan = planFromAPI
-    ? {
-        ...planFromAPI,
-        startDate: planFromAPI.startDate || startDate,
-        endDate:   planFromAPI.endDate   || endDate,
-      }
-    : { type: planFromDOM || 'Free', startDate, endDate };
-
-  // Subscription cost per plan type (monthly, USD)
-  const PLAN_COSTS = { Pro: 10, Individual: 10, Business: 19, Enterprise: 39, Free: 0 };
-  const subscriptionCost = PLAN_COSTS[plan.type] ?? 0;
-
-  // Compute dollar-based pct: spend / subscription cost.
-  // Default spend to 0 for paid plans so we always show something meaningful.
-  const spendAmount = spend?.amount ?? null;
-  const dollarPct = (subscriptionCost > 0 && spendAmount !== null)
-    ? Math.min(100, Math.round((spendAmount / subscriptionCost) * 100))
-    : pct;  // fall back to DOM-detected pct (e.g. aria progress bar) if no cost known
-
-  const aiCredits = detectAiCredits();
-  const hasMeaningfulData = planFromAPI || planFromDOM || pct !== null || seats || spend || aiCredits;
-  if (!hasMeaningfulData) return null;
-
-  const payload = {
-    source: 'github-dom',
-    pct: dollarPct,
-    subscriptionCost,
-    plan,
-    seats,
-    spend,
-    aiCredits,
-    ts: Date.now(),
-  };
-
-  if (JSON.stringify(payload) !== JSON.stringify(lastSent)) {
-    lastSent = payload;
-    chrome.runtime.sendMessage({ type: 'COPILOT_USAGE_UPDATE', payload }).catch(() => {});
+  function isAlive() {
+    try { return Boolean(chrome.runtime?.id); } catch (_) { return false; }
   }
-  return payload;
-}
 
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg.type === 'REQUEST_COPILOT_REFRESH') {
-    extractUsage(true)
-      .then(payload => sendResponse({ success: !!payload, payload }))
-      .catch(err   => sendResponse({ success: false, error: err.toString() }));
-    return true;
+  let observerTimer = null;
+  const observer = new MutationObserver(() => {
+    if (!isAlive()) { cleanup(); return; }
+    if (!isCopilotSettingsRoute()) return;
+    clearTimeout(observerTimer);
+    observerTimer = setTimeout(() => extractUsage(false).catch(() => {}), 750);
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+
+  const intervalId = setInterval(() => {
+    if (!isAlive()) { cleanup(); return; }
+    if (!isCopilotSettingsRoute()) return;
+    extractUsage(false).catch(() => {});
+  }, 60_000);
+
+  function cleanup() {
+    observer.disconnect();
+    clearInterval(intervalId);
+    clearTimeout(observerTimer);
   }
-});
 
-function isAlive() {
-  try { return !!chrome.runtime?.id; } catch (_) { return false; }
-}
-
-let _observerTimer = null;
-const observer = new MutationObserver(() => {
-  if (!isAlive()) { observer.disconnect(); return; }
-  clearTimeout(_observerTimer);
-  _observerTimer = setTimeout(() => extractUsage().catch(() => {}), 500);
-});
-observer.observe(document.body, { childList: true, subtree: true });
-
-window.addEventListener('beforeunload', () => observer.disconnect(), { once: true });
-
-const intervalId = setInterval(() => {
-  if (!isAlive()) { clearInterval(intervalId); return; }
-  extractUsage(false).catch(() => {});
-}, 60_000);
-
-extractUsage().catch(() => {});
+  window.addEventListener('pagehide', cleanup, { once: true });
+  extractUsage(true).catch(() => {});
+})();

@@ -1,179 +1,181 @@
-// content.js — extracts Claude usage info from the claude.ai DOM and API
-// and forwards it to the background service worker.
+// content.js — extracts Claude usage info from claude.ai API (with DOM fallback
+// only when API fails and never clobbering active API data) and forwards it to
+// the background service worker.
 
-const SELECTORS = [
-  '[data-testid="usage-limit"]',
-  '[data-testid="token-count"]',
-  '.usage-limit',
-  '[class*="UsageLimit"]',
-  '[class*="usage-limit"]',
-  '[class*="tokenCount"]',
-];
+(() => {
+  'use strict';
 
-const USAGE_PATTERN = /(\d+)\s+of\s+(\d+)\s+message/i;
-const RESET_PATTERN = /resets?\s+in\s+([\d]+h?\s*[\d]*m?)/i;
+  const {
+    toFinitePct,
+    formatResetText,
+    canonicalFingerprint,
+    selectClaudeOrgAndPlan,
+  } = globalThis.AIUsageShared;
 
-let lastSent = null;
-let lastApiFetchTime = 0;
-const API_COOLDOWN_MS = 30000;
+  const SELECTORS = [
+    '[data-testid="usage-limit"]',
+    '[data-testid="token-count"]',
+    '.usage-limit',
+    '[class*="UsageLimit"]',
+    '[class*="usage-limit"]',
+    '[class*="tokenCount"]',
+  ];
 
-function parseUsageText(text) {
-  const match = text.match(USAGE_PATTERN);
-  if (!match) return null;
-  const used = Number(match[1]);
-  const total = Number(match[2]);
-  if (!total) return null;
-  return { used, total };
-}
+  const USAGE_PATTERN = /(\d+)\s+of\s+(\d+)\s+message/i;
+  const RESET_PATTERN = /resets?\s+in\s+([\d]+h?\s*[\d]*m?)/i;
 
-function findUsageFromSelectors() {
-  for (const selector of SELECTORS) {
-    const els = document.querySelectorAll(selector);
-    for (const el of els) {
-      const text = el.textContent || '';
-      const parsed = parseUsageText(text);
-      if (parsed) return parsed;
-    }
+  const API_COOLDOWN_MS = 30_000;
+  const BACKOFF_STEPS_MS = [60_000, 5 * 60_000, 15 * 60_000];
+
+  let lastSent = null;
+  let lastSentFingerprint = '';
+  let lastApiFetchTime = 0;
+  let authErrorCount = 0;
+  let nextAllowedFetchTime = 0;
+
+  function parseUsageText(text) {
+    const match = text.match(USAGE_PATTERN);
+    if (!match) return null;
+    const used = Number(match[1]);
+    const total = Number(match[2]);
+    if (!Number.isFinite(used) || !Number.isFinite(total) || total <= 0) return null;
+    return { used, total };
   }
-  return null;
-}
 
-function findUsageFromTextNodes() {
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  let node;
-  while ((node = walker.nextNode())) {
-    const parsed = parseUsageText(node.textContent || '');
-    if (parsed) return parsed;
-  }
-  return null;
-}
-
-function findUsageFromInnerText() {
-  return parseUsageText(document.body.innerText || '');
-}
-
-function findResetText() {
-  const match = (document.body.innerText || '').match(RESET_PATTERN);
-  return match ? match[1].trim() : null;
-}
-
-function formatResetText(resetsAt) {
-  if (!resetsAt) return null;
-  const rawDiff = new Date(resetsAt).getTime() - Date.now();
-  if (rawDiff <= 0) return '0m';
-  
-  // Round to nearest minute to prevent off-by-one errors from millisecond diffs
-  const diff = Math.round(rawDiff / 60000) * 60000;
-  if (diff <= 0) return '0m';
-  
-  const d = Math.floor(diff / (24 * 3600 * 1000));
-  const h = Math.floor((diff % (24 * 3600 * 1000)) / (3600 * 1000));
-  const m = Math.floor((diff % (3600 * 1000)) / (60 * 1000));
-  
-  const parts = [];
-  if (d > 0) parts.push(`${d}d`);
-  if (h > 0) parts.push(`${h}h`);
-  if (m > 0 || parts.length === 0) parts.push(`${m}m`);
-  return parts.join(' ');
-}
-
-async function fetchUsageFromAPI() {
-  try {
-    const orgsResponse = await fetch('/api/organizations');
-    if (!orgsResponse.ok) {
-      if (orgsResponse.status === 401 || orgsResponse.status === 403) lastApiFetchTime = 0;
-      return null;
-    }
-    const orgs = await orgsResponse.json();
-    if (!orgs || orgs.length === 0) return null;
-
-    const org = orgs[0];
-    const orgId = org.uuid;
-    const orgName = org.name || 'Claude Limits';
-
-    const sub = org.active_billing_subscription || org.subscription || {};
-    const capabilities = org.capabilities || [];
-    const tier = (sub.tier || org.pricing_tier || org.tier || '').toLowerCase();
-
-    // Loop through all organizations to find the highest subscription plan tier
-    let planType = 'Free';
-    let chosenSub = {};
-
-    for (const o of orgs) {
-      const oSub = o.active_billing_subscription || o.subscription || {};
-      const oCapabilities = o.capabilities || [];
-      const oTier = (oSub.tier || o.pricing_tier || o.tier || '').toLowerCase();
-
-      let currentType = 'Free';
-      if (oTier.includes('enterprise') || oCapabilities.some(c => c.toLowerCase().includes('enterprise'))) {
-        currentType = 'Enterprise';
-      } else if (oTier.includes('team') || oCapabilities.some(c => c.toLowerCase().includes('team'))) {
-        currentType = 'Team';
-      } else if (oTier.includes('pro') || oCapabilities.some(c => c.toLowerCase().includes('pro'))) {
-        currentType = 'Pro';
-      } else if (oTier) {
-        currentType = oTier.charAt(0).toUpperCase() + oTier.slice(1);
-      }
-
-      // Elevate planType if a higher one is found
-      if (currentType === 'Enterprise') {
-        planType = 'Enterprise';
-        chosenSub = oSub;
-      } else if (currentType === 'Team' && planType !== 'Enterprise') {
-        planType = 'Team';
-        chosenSub = oSub;
-      } else if (currentType === 'Pro' && planType !== 'Enterprise' && planType !== 'Team') {
-        planType = 'Pro';
-        chosenSub = oSub;
-      } else if (planType === 'Free' && currentType !== 'Free') {
-        planType = currentType;
-        chosenSub = oSub;
+  function findUsageFromSelectors() {
+    for (const selector of SELECTORS) {
+      const els = document.querySelectorAll(selector);
+      for (const el of els) {
+        const parsed = parseUsageText(el.textContent || '');
+        if (parsed) return parsed;
       }
     }
-
-    const plan = {
-      type: planType,
-      startDate: chosenSub.current_period_start || chosenSub.start_date || null,
-      endDate: chosenSub.current_period_end || chosenSub.end_date || null,
-      provider: chosenSub.provider || chosenSub.payment_processor || null
-    };
-
-    const usageResponse = await fetch(`/api/organizations/${orgId}/usage`);
-    if (!usageResponse.ok) {
-      if (usageResponse.status === 401 || usageResponse.status === 403) lastApiFetchTime = 0;
-      return null;
-    }
-    const usageData = await usageResponse.json();
-
-    return {
-      orgName,
-      orgId,
-      plan,
-      debug_org: org,
-      ...usageData
-    };
-  } catch (err) {
-    console.debug('[AI Usage Tracker] API fetch failed:', err);
     return null;
   }
-}
 
-async function extractUsage(force = false) {
-  const now = Date.now();
-  let apiSuccess = false;
+  function findUsageFromTextNodes() {
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const parsed = parseUsageText(node.textContent || '');
+      if (parsed) return parsed;
+    }
+    return null;
+  }
 
-  if (force || now - lastApiFetchTime > API_COOLDOWN_MS) {
+  function findResetText() {
+    for (const selector of SELECTORS) {
+      const els = document.querySelectorAll(selector);
+      for (const el of els) {
+        const match = (el.textContent || '').match(RESET_PATTERN);
+        if (match) return match[1].trim();
+      }
+    }
+    return null;
+  }
+
+  function applyAuthBackoff() {
+    const delay = BACKOFF_STEPS_MS[Math.min(authErrorCount, BACKOFF_STEPS_MS.length - 1)];
+    authErrorCount += 1;
+    nextAllowedFetchTime = Date.now() + delay;
+  }
+
+  function getPreferredOrgId() {
+    return new Promise((resolve) => {
+      try {
+        chrome.storage?.local?.get(['claudePreferredOrgId'], (data) => {
+          resolve(data?.claudePreferredOrgId || null);
+        });
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
+  async function fetchUsageFromAPI() {
+    try {
+      const orgsResponse = await fetch('/api/organizations', { credentials: 'include' });
+      if (!orgsResponse.ok) {
+        if (orgsResponse.status === 401 || orgsResponse.status === 403 || orgsResponse.status === 429) {
+          applyAuthBackoff();
+        }
+        return null;
+      }
+      const orgs = await orgsResponse.json();
+      const preferredOrgId = await getPreferredOrgId();
+      const selected = selectClaudeOrgAndPlan(orgs, preferredOrgId);
+      if (!selected) return null;
+
+      const { orgId, orgName, plan, allOrgs } = selected;
+      try {
+        chrome.storage?.local?.set({ claudeOrgs: allOrgs });
+      } catch (_) {}
+
+      const usageResponse = await fetch(`/api/organizations/${encodeURIComponent(orgId)}/usage`, {
+        credentials: 'include',
+      });
+      if (!usageResponse.ok) {
+        if (usageResponse.status === 401 || usageResponse.status === 403 || usageResponse.status === 429) {
+          applyAuthBackoff();
+        }
+        return null;
+      }
+      const usageData = await usageResponse.json();
+      if (!usageData || typeof usageData !== 'object') return null;
+
+      authErrorCount = 0;
+      nextAllowedFetchTime = 0;
+
+      return {
+        orgName,
+        orgId,
+        plan,
+        five_hour: usageData.five_hour || null,
+        seven_day: usageData.seven_day || null,
+        seven_day_sonnet: usageData.seven_day_sonnet || null,
+        seven_day_opus: usageData.seven_day_opus || null,
+        extra_usage: usageData.extra_usage || null,
+      };
+    } catch (err) {
+      console.debug('[AI Usage Tracker] API fetch failed:', err);
+      return null;
+    }
+  }
+
+  function sendIfChanged(payload) {
+    const fp = canonicalFingerprint(payload);
+    if (!fp || fp === lastSentFingerprint) return false;
+    lastSentFingerprint = fp;
+    lastSent = payload;
+    chrome.runtime.sendMessage({ type: 'USAGE_UPDATE', payload }).catch(() => {});
+    return true;
+  }
+
+  async function extractUsage(force = false) {
+    const now = Date.now();
+    const inBackoff = !force && now < nextAllowedFetchTime;
+    const inCooldown = !force && (now - lastApiFetchTime <= API_COOLDOWN_MS);
+
+    // During cooldown or auth backoff, return cached API payload without running
+    // expensive DOM scans or clobbering API data while Claude streams responses.
+    if (inBackoff || inCooldown) {
+      if (lastSent?.source === 'api') return lastSent;
+      return lastSent;
+    }
+
     lastApiFetchTime = now;
     const apiData = await fetchUsageFromAPI();
     if (apiData) {
-      apiSuccess = true;
-      const maxPct = Math.round(Math.max(
-        apiData.five_hour?.utilization || 0,
-        apiData.seven_day?.utilization || 0,
-        apiData.seven_day_sonnet?.utilization || 0,
-        apiData.seven_day_opus?.utilization || 0
-      ));
-      
+      const metrics = [
+        toFinitePct(apiData.five_hour?.utilization),
+        toFinitePct(apiData.seven_day?.utilization),
+        toFinitePct(apiData.seven_day_sonnet?.utilization),
+        toFinitePct(apiData.seven_day_opus?.utilization),
+      ].filter((v) => v != null);
+
+      const maxPct = metrics.length ? Math.max(...metrics.map((v) => Math.round(v))) : null;
+      const weeklyPct = toFinitePct(apiData.seven_day?.utilization);
+
       const payload = {
         source: 'api',
         orgName: apiData.orgName,
@@ -184,38 +186,22 @@ async function extractUsage(force = false) {
         seven_day_opus: apiData.seven_day_opus,
         extra_usage: apiData.extra_usage,
         pct: maxPct,
-        used: Math.round(apiData.seven_day?.utilization || 0),
+        used: weeklyPct != null ? Math.round(weeklyPct) : null,
         total: 100,
         resetText: formatResetText(apiData.seven_day?.resets_at),
         ts: now,
         plan: apiData.plan,
-        debug_org: apiData.debug_org
       };
 
-      if (JSON.stringify(payload) !== JSON.stringify(lastSent)) {
-        lastSent = payload;
-        chrome.runtime.sendMessage({ type: 'USAGE_UPDATE', payload })
-          .catch((err) => {
-            // Background may be asleep or popup is closed — ignore.
-          });
-      }
+      sendIfChanged(payload);
       return payload;
     }
-  }
 
-  // Fallback to DOM scraping if API failed or within cooldown period and API wasn't fetched
-  if (!apiSuccess) {
-    let usage = findUsageFromSelectors();
-    if (!usage) usage = findUsageFromTextNodes();
-    if (!usage) usage = findUsageFromInnerText();
+    // Never overwrite active API data with generic DOM chat text matches
+    if (lastSent?.source === 'api') return lastSent;
 
-    if (!usage) {
-      if (lastSent && lastSent.source === 'api') {
-        // Don't overwrite rich API data with null DOM data
-        return lastSent;
-      }
-      return null;
-    }
+    const usage = findUsageFromSelectors() || findUsageFromTextNodes();
+    if (!usage) return null;
 
     const { used, total } = usage;
     const payload = {
@@ -227,51 +213,44 @@ async function extractUsage(force = false) {
       ts: now,
     };
 
-    if (JSON.stringify(payload) !== JSON.stringify(lastSent)) {
-      lastSent = payload;
-      chrome.runtime.sendMessage({ type: 'USAGE_UPDATE', payload })
-        .catch((err) => {
-          // Background may be asleep or popup is closed — ignore.
-        });
-    }
+    sendIfChanged(payload);
     return payload;
   }
-  return null;
-}
 
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg.type === 'REQUEST_REFRESH') {
-    extractUsage(msg.force || false)
-      .then((payload) => {
-        sendResponse({ success: !!payload, payload });
-      })
-      .catch((err) => {
-        sendResponse({ success: false, error: err.toString() });
-      });
-    return true; // Keep message channel open for async response
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!msg || typeof msg !== 'object' || sender?.id !== chrome.runtime.id) return undefined;
+    if (msg.type === 'REQUEST_REFRESH') {
+      extractUsage(Boolean(msg.force))
+        .then((payload) => sendResponse({ success: Boolean(payload), payload }))
+        .catch((err) => sendResponse({ success: false, error: String(err) }));
+      return true;
+    }
+    return undefined;
+  });
+
+  function isAlive() {
+    try { return Boolean(chrome.runtime?.id); } catch (_) { return false; }
   }
-});
 
-function isAlive() {
-  try { return !!chrome.runtime?.id; } catch (_) { return false; }
-}
+  let observerTimer = null;
+  const observer = new MutationObserver(() => {
+    if (!isAlive()) { cleanup(); return; }
+    clearTimeout(observerTimer);
+    observerTimer = setTimeout(() => extractUsage(false).catch(() => {}), 750);
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
 
-let _observerTimer = null;
-const observer = new MutationObserver(() => {
-  if (!isAlive()) { observer.disconnect(); return; }
-  clearTimeout(_observerTimer);
-  _observerTimer = setTimeout(() => extractUsage().catch(() => {}), 500);
-});
-observer.observe(document.body, { childList: true, subtree: true });
+  const intervalId = setInterval(() => {
+    if (!isAlive()) { cleanup(); return; }
+    extractUsage(false).catch(() => {});
+  }, 60_000);
 
-window.addEventListener('beforeunload', () => observer.disconnect(), { once: true });
+  function cleanup() {
+    observer.disconnect();
+    clearInterval(intervalId);
+    clearTimeout(observerTimer);
+  }
 
-const intervalId = setInterval(() => {
-  if (!isAlive()) { clearInterval(intervalId); return; }
-  extractUsage(false).catch(() => {});
-}, 60_000);
-
-extractUsage().catch(() => {});
-
-
-
+  window.addEventListener('pagehide', cleanup, { once: true });
+  extractUsage(true).catch(() => {});
+})();

@@ -1,947 +1,754 @@
-const refreshIcon = `
-<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="vertical-align: middle;">
-  <path d="M23 4v6h-6"></path>
-  <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
-</svg>`;
+// popup.js — Extension popup UI with safe HTML escaping, WCAG 2.1 AA ARIA
+// semantics, centralized state reads, non-destructive error banners,
+// sparklines/timestamps on all tabs, and monthly spend summary.
 
-const sunIcon = `
-<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-  <circle cx="12" cy="12" r="5"></circle>
-  <line x1="12" y1="1" x2="12" y2="3"></line>
-  <line x1="12" y1="21" x2="12" y2="23"></line>
-  <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
-  <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
-  <line x1="1" y1="12" x2="3" y2="12"></line>
-  <line x1="21" y1="12" x2="23" y2="12"></line>
-  <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
-  <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
-</svg>`;
+(() => {
+  'use strict';
 
-const moonIcon = `
-<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
-</svg>`;
+  const {
+    SERVICE_LABELS,
+    esc,
+    sanitizeClassToken,
+    clampPct,
+    toFinitePct,
+    formatResetText,
+    timeAgo,
+    estimateMonthlySpend,
+  } = globalThis.AIUsageShared;
 
-function esc(str) {
-  const d = document.createElement('div');
-  d.textContent = String(str ?? '');
-  return d.innerHTML;
-}
+  const POPUP_KEYS = [
+    'usage',
+    'copilotUsage',
+    'usageByService',
+    'activeService',
+    'theme',
+    'showCopilot',
+    'showChatGPT',
+    'showCodex',
+    'defaultHero',
+    'usageHistory',
+    'customPlanCosts',
+    'monthlyBudgetUsd',
+  ];
 
-function formatResetText(resetsAt) {
-  if (!resetsAt) return null;
-  const rawDiff = new Date(resetsAt).getTime() - Date.now();
-  if (rawDiff <= 0) return '0m';
+  const refreshIcon = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 4v6h-6"></path><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>`;
+  const sunIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line></svg>`;
+  const moonIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>`;
 
-  // Round to nearest minute to prevent off-by-one errors from millisecond diffs
-  const diff = Math.round(rawDiff / 60000) * 60000;
-  if (diff <= 0) return '0m';
+  let lastErrorMessage = '';
+  let lastErrorTimer = null;
+  let isRefreshing = false;
 
-  const d = Math.floor(diff / (24 * 3600 * 1000));
-  const h = Math.floor((diff % (24 * 3600 * 1000)) / (3600 * 1000));
-  const m = Math.floor((diff % (3600 * 1000)) / (60 * 1000));
-
-  const parts = [];
-  if (d > 0) parts.push(`${d}d`);
-  if (h > 0) parts.push(`${h}h`);
-  if (m > 0 || parts.length === 0) parts.push(`${m}m`);
-  return parts.join(' ');
-}
-
-function timeAgo(ts) {
-  const diff = Math.round((Date.now() - ts) / 1000);
-  if (diff < 60) return 'just now';
-  if (diff < 3600) return Math.floor(diff / 60) + 'm ago';
-  return Math.floor(diff / 3600) + 'h ago';
-}
-
-function formatDate(dateString) {
-  if (!dateString) return '—';
-  try {
+  function formatDate(dateString) {
+    if (!dateString) return '—';
     const date = new Date(dateString);
-    if (isNaN(date.getTime())) return '—';
+    if (Number.isNaN(date.getTime())) return '—';
     return date.toLocaleDateString('en-US', {
       month: 'short',
       day: 'numeric',
-      year: 'numeric'
+      year: 'numeric',
     });
-  } catch (e) {
-    return '—';
-  }
-}
-
-function getColorForPct(pct) {
-  if (pct < 50) {
-    return {
-      bar: 'linear-gradient(90deg, #1D9E75, #34d399)',
-      circle: '#1D9E75'
-    };
-  }
-  if (pct < 80) {
-    return {
-      bar: 'linear-gradient(90deg, #BA7517, #fbbf24)',
-      circle: '#BA7517'
-    };
-  }
-  return {
-    bar: 'linear-gradient(90deg, #E24B4A, #f87171)',
-    circle: '#E24B4A'
-  };
-}
-
-function setupThemeToggle() {
-  const toggleBtn = document.getElementById('theme-toggle');
-  if (!toggleBtn) return;
-
-  // Wrap privacy badge + theme toggle in a group so they sit flush together
-  if (!toggleBtn.parentElement.querySelector('.header-right')) {
-    const group = document.createElement('div');
-    group.className = 'header-right';
-
-    const badge = document.createElement('div');
-    badge.className = 'privacy-badge';
-    badge.setAttribute('role', 'img');
-    badge.setAttribute('aria-label', 'Privacy information');
-    badge.innerHTML = `
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-      </svg>
-      <div class="privacy-tooltip">
-        <strong>Privacy</strong>
-        All data stored locally in Chrome. Nothing sent to any server. No analytics or tracking.
-      </div>`;
-
-    toggleBtn.parentElement.insertBefore(group, toggleBtn);
-    group.appendChild(badge);
-    group.appendChild(toggleBtn);
   }
 
-  // Clone immediately to remove old listeners
-  const newToggleBtn = toggleBtn.cloneNode(true);
-  toggleBtn.replaceWith(newToggleBtn);
+  function getColorForPct(pct) {
+    const safe = clampPct(pct) ?? 0;
+    if (safe < 50) return { bar: 'linear-gradient(90deg, #1D9E75, #34d399)', circle: '#1D9E75' };
+    if (safe < 80) return { bar: 'linear-gradient(90deg, #BA7517, #fbbf24)', circle: '#BA7517' };
+    return { bar: 'linear-gradient(90deg, #E24B4A, #f87171)', circle: '#E24B4A' };
+  }
 
-  chrome.storage.local.get(['theme'], ({ theme }) => {
-    const currentTheme = theme || 'dark';
-    if (currentTheme === 'light') {
-      document.body.classList.add('light-theme');
-      newToggleBtn.innerHTML = moonIcon;
-      newToggleBtn.title = 'Switch to Dark Theme';
-    } else {
-      document.body.classList.remove('light-theme');
-      newToggleBtn.innerHTML = sunIcon;
-      newToggleBtn.title = 'Switch to Light Theme';
-    }
-  });
+  function buildSparklineSvg(points, color) {
+    if (!Array.isArray(points) || points.length < 2) return '';
+    const w = 120;
+    const h = 22;
+    const coords = points.map((p, i) => {
+      const x = (i / (points.length - 1)) * w;
+      const pct = clampPct(p?.pct) ?? 0;
+      const y = h - (pct / 100) * (h - 2) - 1;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(' ');
+    return `<svg class="sparkline-svg" width="100%" height="${h}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">
+      <polyline fill="none" stroke="${esc(color)}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" points="${coords}"/>
+    </svg>`;
+  }
 
-  newToggleBtn.addEventListener('click', () => {
-    chrome.storage.local.get(['theme'], ({ theme }) => {
-      const newTheme = (theme || 'dark') === 'light' ? 'dark' : 'light';
-      chrome.storage.local.set({ theme: newTheme }, () => {
-        if (newTheme === 'light') {
-          document.body.classList.add('light-theme');
-        } else {
-          document.body.classList.remove('light-theme');
-        }
-        chrome.storage.local.get(['usage', 'copilotUsage', 'usageByService', 'activeService', 'showCopilot', 'showChatGPT', 'showCodex'], (d) => {
-          renderUI(d.activeService || 'claude', d.usage, d.copilotUsage, d.showCopilot, d.usageByService, d.showChatGPT, d.showCodex);
-        });
-      });
-    });
-  });
-}
+  function buildProgressBar(pct, label) {
+    const safePct = clampPct(pct) ?? 0;
+    const color = getColorForPct(safePct);
+    return `<div class="progress-bar-container" role="progressbar" aria-label="${esc(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${safePct}">
+      <div class="progress-bar-fill" style="width: ${safePct}%; background: ${color.bar};"></div>
+    </div>`;
+  }
 
-function buildSparklineSvg(points, color) {
-  if (!Array.isArray(points) || points.length < 2) return '';
-  const w = 120;
-  const h = 22;
-  const coords = points.map((p, i) => {
-    const x = (i / (points.length - 1)) * w;
-    const y = h - (Math.max(0, Math.min(100, Number(p.pct || 0))) / 100) * (h - 2) - 1;
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
-  }).join(' ');
-  return `<svg width="100%" height="${h}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" style="display:block;margin-top:6px;opacity:0.9">
-    <polyline fill="none" stroke="${color}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" points="${coords}"/>
-  </svg>`;
-}
+  function formatPaceHint(pct, resetsAt, windowHours) {
+    const safePct = clampPct(pct);
+    if (!resetsAt || !windowHours || safePct == null || safePct <= 0) return '';
+    const targetMs = new Date(resetsAt).getTime();
+    if (!Number.isFinite(targetMs)) return '';
+    const remainingMs = targetMs - Date.now();
+    const windowMs = windowHours * 3600 * 1000;
+    if (remainingMs <= 0 || remainingMs >= windowMs) return '';
+    const elapsedFraction = (windowMs - remainingMs) / windowMs;
+    if (elapsedFraction < 0.08) return '';
+    const projected = Math.round(safePct / elapsedFraction);
+    if (projected > 100) return ` · On pace for ${Math.min(projected, 999)}%`;
+    return '';
+  }
 
-function formatPaceHint(pct, resetsAt, windowHours) {
-  if (!resetsAt || !windowHours || pct <= 0) return '';
-  const remainingMs = new Date(resetsAt).getTime() - Date.now();
-  const windowMs = windowHours * 3600 * 1000;
-  if (remainingMs <= 0 || remainingMs >= windowMs) return '';
-  const elapsedFraction = (windowMs - remainingMs) / windowMs;
-  if (elapsedFraction < 0.08) return '';
-  const projected = Math.round(pct / elapsedFraction);
-  if (projected > 100) return ` · On pace for ${Math.min(projected, 999)}%`;
-  return '';
-}
+  function showErrorBanner(message) {
+    lastErrorMessage = message;
+    clearTimeout(lastErrorTimer);
+    lastErrorTimer = setTimeout(() => {
+      lastErrorMessage = '';
+      renderFromStorage();
+    }, 3500);
+    renderFromStorage();
+  }
 
-function renderClaudeDashboard(usage, options = {}) {
-  const root = document.getElementById('root');
+  function buildSpendSummaryHtml(usageByService, data) {
+    const spend = estimateMonthlySpend(usageByService, data);
+    if (spend.total <= 0) return '';
+    const budget = toFinitePct(data?.monthlyBudgetUsd);
+    const budgetText = budget != null && budget > 0 ? ` / $${budget.toFixed(0)} budget` : '';
+    return `<div class="spend-summary">
+      <span>Est. monthly AI spend</span>
+      <strong>$${spend.total.toFixed(2)}${esc(budgetText)}</strong>
+    </div>`;
+  }
 
-  if (!usage) {
-    root.innerHTML = `
-      <div class="app-container">
-        <div class="header">
-          <div id="service-toggle-placeholder"></div>
-          <button id="theme-toggle" class="theme-toggle-btn" title="Toggle Theme" aria-label="Toggle Theme">
-            <!-- sun/moon icon -->
-          </button>
-        </div>
-        <div class="bento-card">
-          <div class="empty-view">
-            <span>No usage data found yet.</span>
-            <a href="https://claude.ai" target="_blank">Open claude.ai →</a>
-          </div>
-        </div>
-        <button class="btn-refresh" id="refresh-btn" type="button">
-          ${refreshIcon} <span>Refresh Usage Data</span>
+  function buildHeaderHtml(enabled, activeSvc, theme) {
+    const tabs = enabled.map((service) => {
+      const isActive = service === activeSvc;
+      return `<button type="button" role="tab" aria-selected="${isActive}" tabindex="${isActive ? '0' : '-1'}" class="service-btn ${isActive ? 'active' : ''}" id="btn-${esc(service)}" data-service="${esc(service)}">${esc(SERVICE_LABELS[service] || service)}</button>`;
+    }).join('');
+    const isLight = theme === 'light';
+    return `<div class="header">
+      <div class="service-toggle" role="tablist" aria-label="AI services">${tabs}</div>
+      <div class="header-right">
+        <button type="button" class="privacy-badge" aria-label="Privacy information">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+          </svg>
+          <span class="privacy-tooltip" role="tooltip">
+            <strong>Privacy</strong>
+            All data stored locally in Chrome. Nothing sent to any server. No analytics or tracking.
+          </span>
         </button>
-        <div class="footer-row">
-          <button class="footer-link" id="settings-btn" type="button">Settings</button>
-          <a class="footer-link" href="https://claude.ai" target="_blank">Open Claude →</a>
-        </div>
-      </div>`;
-
-    setupThemeToggle();
-    document.getElementById('settings-btn').addEventListener('click', () => {
-      chrome.runtime.openOptionsPage();
-    });
-    document.getElementById('refresh-btn').addEventListener('click', triggerRefresh);
-    return;
+        <button type="button" id="theme-toggle" class="theme-toggle-btn" title="${isLight ? 'Switch to Dark Theme' : 'Switch to Light Theme'}" aria-label="Toggle Theme">
+          ${isLight ? moonIcon : sunIcon}
+        </button>
+      </div>
+    </div>`;
   }
 
-  // Common UI elements
-  const { pct, used, total, resetText, ts } = usage;
-  const isApi = usage.source === 'api';
+  function buildFooterHtml(url, label, ts) {
+    const updatedStr = ts ? `Updated ${timeAgo(ts)}` : '';
+    return `<div class="footer-row">
+      <button class="footer-link" id="settings-btn" type="button">Settings</button>
+      ${updatedStr ? `<span title="Last refreshed">${esc(updatedStr)}</span>` : ''}
+      <a class="footer-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)} →</a>
+    </div>
+    <div class="shortcut-hint">Shortcuts: 1–4 switch tabs · R refresh · T theme</div>`;
+  }
 
-  let topLabel = 'LIMIT USAGE';
-  let topPct = pct;
-  let topResetStr = resetText ? `Resets in ${resetText}` : 'Resets in —';
-  let middleGridHtml = '';
+  function buildRefreshButtonHtml(label) {
+    return `<button class="btn-refresh${isRefreshing ? ' loading' : ''}" id="refresh-btn" type="button" ${isRefreshing ? 'disabled' : ''}>
+      ${refreshIcon} <span>${esc(isRefreshing ? 'Refreshing...' : label)}</span>
+    </button>`;
+  }
 
-  if (isApi) {
-    const weeklyPct = Math.round(usage.seven_day?.utilization || 0);
-    const weeklyResetText = formatResetText(usage.seven_day?.resets_at);
-    const weeklyResetStr = weeklyResetText ? `${weeklyResetText} left` : '—';
-
-    const sessionPct = Math.round(usage.five_hour?.utilization || 0);
-    const sessionResetText = formatResetText(usage.five_hour?.resets_at);
-    const sessionResetStr = sessionResetText ? `${sessionResetText} left` : '—';
-
-    const orgName = usage.orgName || 'Workspace';
-    let orgPct = 0;
-    let orgResetAt = null;
-    if (usage.seven_day_sonnet) {
-      orgPct = Math.round(usage.seven_day_sonnet.utilization);
-      orgResetAt = usage.seven_day_sonnet.resets_at;
-    } else if (usage.seven_day_opus) {
-      orgPct = Math.round(usage.seven_day_opus.utilization);
-      orgResetAt = usage.seven_day_opus.resets_at;
-    } else {
-      orgPct = weeklyPct;
-      orgResetAt = usage.seven_day?.resets_at;
+  function buildClaudeBody(usage, options) {
+    if (!usage) {
+      return `<div class="bento-card">
+        <div class="empty-view">
+          <span>No usage data found yet.</span>
+          <a href="https://claude.ai" target="_blank" rel="noopener noreferrer">Open claude.ai →</a>
+        </div>
+      </div>`;
     }
-    const orgResetText = formatResetText(orgResetAt);
-    const orgResetStr = orgResetText ? `${orgResetText} left` : '—';
 
-    // Hero card respects settings.defaultHero (default: 'session')
-    const defaultHero = options.defaultHero || 'session';
-    let topResetAt = usage.five_hour?.resets_at;
-    let topWindowHours = 5;
+    const isApi = usage.source === 'api';
+    const rawPct = clampPct(usage.pct) ?? 0;
+    const rawUsed = toFinitePct(usage.used) ?? 0;
+    const rawTotal = toFinitePct(usage.total) ?? 100;
 
-    topLabel = 'SESSION LIMIT';
-    topPct = sessionPct;
-    topResetStr = sessionResetText ? `Resets in ${sessionResetText}` : 'Resets in —';
+    let topLabel = 'LIMIT USAGE';
+    let topPct = rawPct;
+    let topResetStr = usage.resetText ? `Resets in ${usage.resetText}` : 'Resets in —';
+    let middleGridHtml = '';
 
-    let leftLabel = 'Weekly';
-    let leftPct = weeklyPct;
-    let leftResetStr = weeklyResetStr;
+    if (isApi) {
+      const weeklyPct = clampPct(usage.seven_day?.utilization) ?? 0;
+      const weeklyResetText = formatResetText(usage.seven_day?.resets_at);
+      const weeklyResetStr = weeklyResetText ? `${weeklyResetText} left` : '—';
 
-    let rightLabel = orgName;
-    let rightPct = orgPct;
-    let rightResetStr = orgResetStr;
+      const sessionPct = clampPct(usage.five_hour?.utilization) ?? 0;
+      const sessionResetText = formatResetText(usage.five_hour?.resets_at);
+      const sessionResetStr = sessionResetText ? `${sessionResetText} left` : '—';
 
-    const showWeeklyHero = defaultHero === 'weekly' || (defaultHero === 'highest' && weeklyPct > sessionPct && weeklyPct >= orgPct);
-    const showOrgHero = defaultHero === 'highest' && orgPct > sessionPct && orgPct > weeklyPct;
+      let modelLabel = usage.orgName || 'Workspace';
+      let modelPct = weeklyPct;
+      let modelResetAt = usage.seven_day?.resets_at;
+      if (usage.seven_day_sonnet) {
+        modelLabel = 'Sonnet Weekly';
+        modelPct = clampPct(usage.seven_day_sonnet.utilization) ?? 0;
+        modelResetAt = usage.seven_day_sonnet.resets_at;
+      } else if (usage.seven_day_opus) {
+        modelLabel = 'Opus Weekly';
+        modelPct = clampPct(usage.seven_day_opus.utilization) ?? 0;
+        modelResetAt = usage.seven_day_opus.resets_at;
+      }
+      const modelResetText = formatResetText(modelResetAt);
+      const modelResetStr = modelResetText ? `${modelResetText} left` : '—';
 
-    if (showWeeklyHero) {
-      topLabel = 'WEEKLY USAGE';
-      topPct = weeklyPct;
-      topResetAt = usage.seven_day?.resets_at;
-      topWindowHours = 24 * 7;
-      topResetStr = weeklyResetText ? `Resets in ${weeklyResetText}` : 'Resets in —';
+      const defaultHero = options.defaultHero || 'session';
+      let topResetAt = usage.five_hour?.resets_at;
+      let topWindowHours = 5;
 
-      leftLabel = 'Session';
-      leftPct = sessionPct;
-      leftResetStr = sessionResetStr;
-    } else if (showOrgHero) {
-      topLabel = `${esc(orgName.toUpperCase())} LIMIT`;
-      topPct = orgPct;
-      topResetAt = orgResetAt;
-      topWindowHours = 24 * 7;
-      topResetStr = orgResetText ? `Resets in ${orgResetText}` : 'Resets in —';
+      topLabel = 'SESSION LIMIT';
+      topPct = sessionPct;
+      topResetStr = sessionResetText ? `Resets in ${sessionResetText}` : 'Resets in —';
 
-      rightLabel = 'Session';
-      rightPct = sessionPct;
-      rightResetStr = sessionResetStr;
-    }
-    topResetStr += formatPaceHint(topPct, topResetAt, topWindowHours);
+      let leftLabel = 'Weekly';
+      let leftPct = weeklyPct;
+      let leftResetStr = weeklyResetStr;
 
-    // Resolve dynamic colors based on percentages
-    const leftColor = getColorForPct(leftPct).circle;
-    const rightColor = getColorForPct(rightPct).circle;
+      let rightLabel = modelLabel;
+      let rightPct = modelPct;
+      let rightResetStr = modelResetStr;
 
-    const leftOffset = (113.1 - (113.1 * Math.min(leftPct, 100)) / 100).toFixed(1);
-    const rightOffset = (113.1 - (113.1 * Math.min(rightPct, 100)) / 100).toFixed(1);
+      const showWeeklyHero = defaultHero === 'weekly' || (defaultHero === 'highest' && weeklyPct > sessionPct && weeklyPct >= modelPct);
+      const showModelHero = defaultHero === 'highest' && modelPct > sessionPct && modelPct > weeklyPct;
 
-    middleGridHtml = `
-      <div class="grid-row">
-        <!-- Left Limit Card -->
+      if (showWeeklyHero) {
+        topLabel = 'WEEKLY USAGE';
+        topPct = weeklyPct;
+        topResetAt = usage.seven_day?.resets_at;
+        topWindowHours = 24 * 7;
+        topResetStr = weeklyResetText ? `Resets in ${weeklyResetText}` : 'Resets in —';
+
+        leftLabel = 'Session';
+        leftPct = sessionPct;
+        leftResetStr = sessionResetStr;
+      } else if (showModelHero) {
+        topLabel = `${modelLabel.toUpperCase()} LIMIT`;
+        topPct = modelPct;
+        topResetAt = modelResetAt;
+        topWindowHours = 24 * 7;
+        topResetStr = modelResetText ? `Resets in ${modelResetText}` : 'Resets in —';
+
+        rightLabel = 'Session';
+        rightPct = sessionPct;
+        rightResetStr = sessionResetStr;
+      }
+      topResetStr += formatPaceHint(topPct, topResetAt, topWindowHours);
+
+      const leftColor = getColorForPct(leftPct).circle;
+      const rightColor = getColorForPct(rightPct).circle;
+      const leftOffset = (113.1 - (113.1 * Math.min(leftPct, 100)) / 100).toFixed(1);
+      const rightOffset = (113.1 - (113.1 * Math.min(rightPct, 100)) / 100).toFixed(1);
+
+      middleGridHtml = `<div class="grid-row">
         <div class="bento-card">
           <span class="card-label" title="${esc(leftLabel)}">${esc(leftLabel)}</span>
           <div class="circle-card-content">
             <div class="circle-svg-wrap">
-              <svg width="44" height="44" viewBox="0 0 44 44">
+              <svg width="44" height="44" viewBox="0 0 44 44" aria-hidden="true">
                 <circle cx="22" cy="22" r="18" fill="none" stroke="var(--circle-empty)" stroke-width="4"/>
-                <circle cx="22" cy="22" r="18" fill="none"
-                  stroke="${leftColor}" stroke-width="4" stroke-linecap="round"
-                  stroke-dasharray="113.1" stroke-dashoffset="${leftOffset}"/>
+                <circle cx="22" cy="22" r="18" fill="none" stroke="${leftColor}" stroke-width="4" stroke-linecap="round" stroke-dasharray="113.1" stroke-dashoffset="${leftOffset}"/>
               </svg>
               <div class="circle-text-center">${leftPct}%</div>
             </div>
             <div class="circle-details">
               <span class="circle-val-text">${leftPct}%</span>
-              <span class="circle-sub-text" title="${leftResetStr}">${leftResetStr}</span>
+              <span class="circle-sub-text" title="${esc(leftResetStr)}">${esc(leftResetStr)}</span>
             </div>
           </div>
         </div>
-
-        <!-- Right Limit Card -->
         <div class="bento-card">
           <span class="card-label" title="${esc(rightLabel)}">${esc(rightLabel)}</span>
           <div class="circle-card-content">
             <div class="circle-svg-wrap">
-              <svg width="44" height="44" viewBox="0 0 44 44">
+              <svg width="44" height="44" viewBox="0 0 44 44" aria-hidden="true">
                 <circle cx="22" cy="22" r="18" fill="none" stroke="var(--circle-empty)" stroke-width="4"/>
-                <circle cx="22" cy="22" r="18" fill="none"
-                  stroke="${rightColor}" stroke-width="4" stroke-linecap="round"
-                  stroke-dasharray="113.1" stroke-dashoffset="${rightOffset}"/>
+                <circle cx="22" cy="22" r="18" fill="none" stroke="${rightColor}" stroke-width="4" stroke-linecap="round" stroke-dasharray="113.1" stroke-dashoffset="${rightOffset}"/>
               </svg>
               <div class="circle-text-center">${rightPct}%</div>
             </div>
             <div class="circle-details">
               <span class="circle-val-text">${rightPct}%</span>
-              <span class="circle-sub-text" title="${rightResetStr}">${rightResetStr}</span>
+              <span class="circle-sub-text" title="${esc(rightResetStr)}">${esc(rightResetStr)}</span>
             </div>
           </div>
         </div>
       </div>`;
-  } else {
-    // Fallback/Scraped DOM view
-    const usageOffset = (113.1 - (113.1 * Math.min(pct, 100)) / 100).toFixed(1);
-    const rem = total - used;
-    const fallbackColor = getColorForPct(pct);
+    } else {
+      const usageOffset = (113.1 - (113.1 * Math.min(rawPct, 100)) / 100).toFixed(1);
+      const rem = Math.max(0, Math.round(rawTotal - rawUsed));
+      const fallbackColor = getColorForPct(rawPct);
 
-    middleGridHtml = `
-      <div class="grid-row">
-        <!-- Messages Used Card -->
+      middleGridHtml = `<div class="grid-row">
         <div class="bento-card">
           <span class="card-label">Used</span>
           <div class="circle-card-content">
             <div class="circle-svg-wrap">
-              <svg width="44" height="44" viewBox="0 0 44 44">
+              <svg width="44" height="44" viewBox="0 0 44 44" aria-hidden="true">
                 <circle cx="22" cy="22" r="18" fill="none" stroke="var(--circle-empty)" stroke-width="4"/>
-                <circle cx="22" cy="22" r="18" fill="none"
-                  stroke="${fallbackColor.circle}" stroke-width="4" stroke-linecap="round"
-                  stroke-dasharray="113.1" stroke-dashoffset="${usageOffset}"/>
+                <circle cx="22" cy="22" r="18" fill="none" stroke="${fallbackColor.circle}" stroke-width="4" stroke-linecap="round" stroke-dasharray="113.1" stroke-dashoffset="${usageOffset}"/>
               </svg>
-              <div class="circle-text-center">${pct}%</div>
+              <div class="circle-text-center">${rawPct}%</div>
             </div>
             <div class="circle-details">
-              <span class="circle-val-text">${used}/${total}</span>
+              <span class="circle-val-text">${esc(Math.round(rawUsed))}/${esc(Math.round(rawTotal))}</span>
               <span class="circle-sub-text">messages</span>
             </div>
           </div>
         </div>
-
-        <!-- Messages Left Card -->
         <div class="bento-card">
           <span class="card-label">Remaining</span>
           <div class="circle-card-content">
-            <div class="circle-details" style="padding-left: 4px;">
-              <span class="circle-val-text" style="font-size: 24px;">${rem}</span>
+            <div class="circle-details">
+              <span class="circle-val-text" style="font-size: 22px;">${esc(rem)}</span>
               <span class="circle-sub-text">messages left</span>
             </div>
           </div>
         </div>
       </div>`;
-  }
-
-  // Extra Charges calculation
-  const credits = usage.extra_usage?.used_credits || 0;
-  const formattedCredits = typeof credits === 'number' ? `$${credits.toFixed(2)}` : `$${credits}`;
-  const chargesActive = typeof credits === 'number' ? credits > 0 : false;
-  const chargesBadgeText = chargesActive ? 'Charges active' : 'No charges';
-
-  // Plan details extraction
-  const plan = usage.plan || { type: 'Free', startDate: null, endDate: null };
-  const planType = plan.type || 'Free';
-  const startDateStr = formatDate(plan.startDate);
-  const endDateStr = formatDate(plan.endDate);
-
-  let billingText = '';
-  if (planType === 'Free') billingText = '$0/mo';
-  else if (planType === 'Pro') billingText = '$20/mo';
-  else if (planType === 'Team') billingText = '$30/mo';
-  else if (planType === 'Enterprise') billingText = 'Custom';
-  else billingText = 'Active';
-
-  // Determine what to render in the date section of the card
-  let dateSectionHtml = '';
-  if (planType === 'Free') {
-    dateSectionHtml = `
-          <div class="plan-dates">
-            <div class="plan-date-col">
-              <span class="date-label">Started</span>
-              <span class="date-value">—</span>
-            </div>
-            <div class="plan-date-col">
-              <span class="date-label">Ends</span>
-              <span class="date-value">—</span>
-            </div>
-          </div>`;
-  } else if (startDateStr === '—') {
-    let providerName = 'iOS';
-    let deviceName = 'iOS device';
-
-    const detectProvider = (plan.provider || '').toLowerCase();
-    if (detectProvider.includes('android') || detectProvider.includes('google') || detectProvider.includes('play')) {
-      providerName = 'Android';
-      deviceName = 'Android device';
-    } else if (detectProvider.includes('stripe') || detectProvider.includes('web')) {
-      providerName = 'Web';
-      deviceName = 'web account settings';
     }
 
-    dateSectionHtml = `
-          <div class="plan-dates-warning" style="font-size: 10px; color: var(--label-color); border-top: 1px solid var(--bar-border); padding-top: 8px; margin-top: 4px; line-height: 1.4; display: flex; align-items: flex-start; gap: 6px;">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink: 0; margin-top: 2px;">
-              <circle cx="12" cy="12" r="10"></circle>
-              <line x1="12" y1="16" x2="12" y2="12"></line>
-              <line x1="12" y1="8" x2="12.01" y2="8"></line>
-            </svg>
-            <span>Subscribed via ${esc(providerName)} app. Manage subscription on your ${esc(deviceName)}.</span>
-          </div>`;
-  } else {
-    dateSectionHtml = `
-          <div class="plan-dates">
-            <div class="plan-date-col">
-              <span class="date-label">Started</span>
-              <span class="date-value">${startDateStr}</span>
-            </div>
-            <div class="plan-date-col">
-              <span class="date-label">Ends</span>
-              <span class="date-value">${endDateStr}</span>
-            </div>
-          </div>`;
-  }
+    const rawCredits = usage.extra_usage?.used_credits;
+    const numericCredits = toFinitePct(rawCredits);
+    const formattedCredits = numericCredits != null ? `$${numericCredits.toFixed(2)}` : (rawCredits ? `$${esc(rawCredits)}` : '$0.00');
+    const chargesActive = numericCredits != null && numericCredits > 0;
 
-  const planBadgeClass = `plan-${planType.toLowerCase()}`;
-  const topColor = getColorForPct(topPct);
-  const sparklineHtml = buildSparklineSvg(options.history, topColor.circle);
-  const updatedStr = ts ? `Updated ${timeAgo(ts)}` : '';
+    const plan = usage.plan || { type: 'Free', startDate: null, endDate: null, provider: null };
+    const planType = plan.type || 'Free';
+    const startDateStr = formatDate(plan.startDate);
+    const endDateStr = formatDate(plan.endDate);
 
-  root.innerHTML = `
-    <div class="app-container">
-      <!-- Header -->
-      <div class="header">
-        <div id="service-toggle-placeholder"></div>
-        <button id="theme-toggle" class="theme-toggle-btn" title="Toggle Theme" aria-label="Toggle Theme">
-          <!-- sun/moon icon -->
-        </button>
-      </div>
+    let billingText = 'Active';
+    if (planType === 'Free') billingText = '$0/mo';
+    else if (planType === 'Pro') billingText = '$20/mo';
+    else if (planType === 'Max 5x' || planType === 'Max') billingText = '$100/mo';
+    else if (planType === 'Max 20x') billingText = '$200/mo';
+    else if (planType === 'Team') billingText = '$30/mo';
+    else if (planType === 'Enterprise') billingText = 'Custom';
 
-      <!-- Top Usage Card -->
-      <div class="bento-card">
-        <span class="card-label">${topLabel}</span>
-        <span class="weekly-value" style="color: ${topColor.circle}">${topPct}%</span>
-        <div class="progress-bar-container">
-          <div class="progress-bar-fill" style="width: ${topPct}%; background: ${topColor.bar};"></div>
+    let dateSectionHtml = '';
+    if (planType !== 'Free' && startDateStr === '—' && plan.provider) {
+      const pLower = String(plan.provider).toLowerCase();
+      let providerLabel = 'external provider';
+      if (pLower.includes('apple') || pLower.includes('ios')) providerLabel = 'iOS app';
+      else if (pLower.includes('android') || pLower.includes('google') || pLower.includes('play')) providerLabel = 'Android app';
+      else if (pLower.includes('stripe') || pLower.includes('web')) providerLabel = 'web billing';
+
+      dateSectionHtml = `<div class="plan-dates-warning">
+        <span>Managed via ${esc(providerLabel)}. Billing dates are unavailable from the web API.</span>
+      </div>`;
+    } else {
+      dateSectionHtml = `<div class="plan-dates">
+        <div class="plan-date-col">
+          <span class="date-label">Started</span>
+          <span class="date-value">${esc(startDateStr)}</span>
         </div>
-        <span class="reset-text">${topResetStr}</span>
+        <div class="plan-date-col">
+          <span class="date-label">Ends</span>
+          <span class="date-value">${esc(endDateStr)}</span>
+        </div>
+      </div>`;
+    }
+
+    const planBadgeClass = `plan-${sanitizeClassToken(planType, 'free')}`;
+    const topColor = getColorForPct(topPct);
+    const sparklineHtml = buildSparklineSvg(options.history, topColor.circle);
+
+    return `<div class="bento-card">
+        <span class="card-label">${esc(topLabel)}</span>
+        <span class="weekly-value" style="color: ${topColor.circle}">${topPct}%</span>
+        ${buildProgressBar(topPct, topLabel)}
+        <span class="reset-text">${esc(topResetStr)}</span>
         ${sparklineHtml}
       </div>
-
-      <!-- Dynamic Grid Rows (Session & Org Specific Quota) -->
       ${middleGridHtml}
-
-      <!-- Extra Charges Card -->
       <div class="bento-card extra-charges-card">
         <div class="extra-charges-left">
           <span class="card-label">Extra Charges</span>
           <span class="extra-charges-val">${formattedCredits}</span>
         </div>
-        <div class="extra-charges-badge" style="${chargesActive ? 'color: #e58c77; background-color: rgba(229,140,119,0.08); border-color: rgba(229,140,119,0.2);' : ''}">
-          ${chargesBadgeText}
+        <div class="extra-charges-badge${chargesActive ? ' charges-active' : ''}">
+          ${chargesActive ? 'Charges active' : 'No charges'}
         </div>
       </div>
-
-      <!-- Plan Details Card -->
       <div class="bento-card plan-details-card">
         <span class="card-label">Plan Details</span>
         <div class="plan-details-content">
           <div class="plan-info-row">
             <span class="plan-type-badge ${planBadgeClass}">${esc(planType)}</span>
-            <span class="plan-billing-cycle">${billingText}</span>
+            <span class="plan-billing-cycle">${esc(billingText)}</span>
           </div>
           ${dateSectionHtml}
         </div>
-      </div>
+      </div>`;
+  }
 
-      <!-- Action Button -->
-      <button class="btn-refresh" id="refresh-btn" type="button">
-        ${refreshIcon} <span>Refresh Usage Data</span>
-      </button>
-
-      <!-- Footer Info -->
-      <div class="footer-row">
-        <button class="footer-link" id="settings-btn" type="button">Settings</button>
-        ${updatedStr ? `<span title="Last refreshed">${updatedStr}</span>` : ''}
-        <a class="footer-link" href="https://claude.ai" target="_blank">Open Claude →</a>
-      </div>
-    </div>`;
-
-  setupThemeToggle();
-
-  // Bind events
-  document.getElementById('settings-btn').addEventListener('click', () => {
-    chrome.runtime.openOptionsPage();
-  });
-  document.getElementById('refresh-btn').addEventListener('click', triggerRefresh);
-}
-
-function triggerRefresh() {
-  const btn = document.getElementById('refresh-btn');
-  if (!btn || btn.classList.contains('loading')) return;
-
-  btn.classList.add('loading');
-  btn.innerHTML = `${refreshIcon} <span>Refreshing...</span>`;
-
-  chrome.runtime.sendMessage({ type: 'TRIGGER_REFRESH' })
-    .then((response) => {
-      btn.classList.remove('loading');
-      chrome.storage.local.get(['usage', 'copilotUsage', 'activeService', 'showCopilot'], (d) => {
-        const payload = (response && response.success) ? response.payload : d.usage;
-        if (!response || !response.success) {
-          btn.innerHTML = `${refreshIcon} <span>Failed to fetch usage</span>`;
-          setTimeout(() => {
-            btn.innerHTML = `${refreshIcon} <span>Refresh Usage Data</span>`;
-          }, 2000);
-        }
-        renderUI(d.activeService || 'claude', payload, d.copilotUsage, d.showCopilot);
-      });
-    })
-    .catch((err) => {
-      btn.classList.remove('loading');
-      chrome.storage.local.get(['usage', 'copilotUsage', 'activeService', 'showCopilot'], (d) => {
-        renderUI(d.activeService || 'claude', d.usage, d.copilotUsage, d.showCopilot);
-      });
-    });
-}
-
-function triggerCopilotRefresh() {
-  const btn = document.getElementById('refresh-btn');
-  if (!btn || btn.classList.contains('loading')) return;
-
-  btn.classList.add('loading');
-  btn.innerHTML = `${refreshIcon} <span>Refreshing...</span>`;
-
-  chrome.tabs.query({ url: 'https://github.com/settings/*' }, (tabs) => {
-    if (tabs && tabs.length > 0) {
-      const targetTab = tabs.find(t => t.active) || tabs.find(t => !t.discarded) || tabs[0];
-      chrome.tabs.sendMessage(targetTab.id, { type: 'REQUEST_COPILOT_REFRESH', force: true })
-        .then((response) => {
-          btn.classList.remove('loading');
-          chrome.storage.local.get(['copilotUsage', 'activeService', 'showCopilot'], (d) => {
-            renderUI(d.activeService || 'copilot', null, d.copilotUsage, d.showCopilot);
-          });
-        })
-        .catch(() => {
-          btn.classList.remove('loading');
-          chrome.storage.local.get(['copilotUsage', 'activeService', 'showCopilot'], (data) => {
-            renderUI(data.activeService || 'copilot', null, data.copilotUsage, data.showCopilot);
-          });
-        });
-    } else {
-      btn.innerHTML = `${refreshIcon} <span>Open GitHub Copilot settings tab first</span>`;
-      setTimeout(() => {
-        btn.classList.remove('loading');
-        chrome.storage.local.get(['copilotUsage', 'activeService', 'showCopilot'], (data) => {
-          renderUI(data.activeService || 'copilot', null, data.copilotUsage, data.showCopilot);
-        });
-      }, 1500);
+  function buildCopilotBody(cu, history) {
+    if (!cu) {
+      return `<div class="bento-card">
+        <div class="empty-view">
+          <span>No Copilot data found yet.</span>
+          <a href="https://github.com/settings/billing" target="_blank" rel="noopener noreferrer">Open GitHub Copilot settings →</a>
+        </div>
+      </div>`;
     }
-  });
-}
 
-function renderCopilotDashboard(cu) {
-  const root = document.getElementById('root');
+    const plan = cu.plan || { type: 'Free', startDate: null, endDate: null };
+    const planType = plan.type || 'Free';
+    const planBadgeClass = `plan-${sanitizeClassToken(planType, 'free')}`;
+    const costMap = { Free: '$0/mo', Pro: '$10/mo', 'Pro+': '$39/mo', Individual: '$10/mo', Business: '$19/seat/mo', Enterprise: '$39/seat/mo' };
+    const billingText = costMap[planType] || 'Active';
+    const startDateStr = formatDate(plan.startDate);
+    const endDateStr = formatDate(plan.endDate);
 
-  // Copilot plan billing text mapping
-  function copilotBillingText(type) {
-    if (type === 'Free') return '$0/mo';
-    if (type === 'Pro') return '$10/mo';
-    if (type === 'Individual') return '$10/mo';
-    if (type === 'Business') return '$19/seat/mo';
-    if (type === 'Enterprise') return '$39/seat/mo';
-    return 'Active';
-  }
+    let topCardHtml = '';
+    const usedCredits = toFinitePct(cu.aiCredits?.used);
+    const totalCredits = toFinitePct(cu.aiCredits?.total);
 
-  if (!cu) {
-    root.innerHTML = `
-      <div class="app-container">
-        <div class="header">
-          <div id="service-toggle-placeholder"></div>
-          <button id="theme-toggle" class="theme-toggle-btn" title="Toggle Theme" aria-label="Toggle Theme"></button>
-        </div>
-        <div class="bento-card">
-          <div class="empty-view">
-            <span>No Copilot data found yet.</span>
-            <a href="https://github.com/settings/billing" target="_blank">Open GitHub Copilot settings →</a>
-          </div>
-        </div>
-        <button class="btn-refresh" id="refresh-btn" type="button">
-          ${refreshIcon} <span>Refresh Copilot Data</span>
-        </button>
-        <div class="footer-row">
-          <button class="footer-link" id="settings-btn" type="button">Settings</button>
-          <a class="footer-link" href="https://github.com/settings/billing/ai_usage" target="_blank">Open Billing →</a>
-        </div>
-      </div>`;
-    setupThemeToggle();
-    document.getElementById('settings-btn').addEventListener('click', () => chrome.runtime.openOptionsPage());
-    document.getElementById('refresh-btn').addEventListener('click', triggerCopilotRefresh);
-    return;
-  }
-
-  const plan = cu.plan || { type: 'Free', startDate: null, endDate: null };
-  const planType = plan.type || 'Free';
-  const planBadgeClass = `plan-${planType.toLowerCase()}`;
-  const billingText = copilotBillingText(planType);
-  const startDateStr = formatDate(plan.startDate);
-  const endDateStr = formatDate(plan.endDate);
-
-  const spend = cu.spend || null;
-  const subscriptionCost = cu.subscriptionCost || 0;
-  const spendAmount = spend?.amount ?? 0;
-  const displayPct = cu.pct ?? 0;
-
-  let topCardHtml = '';
-  if (cu.aiCredits) {
-    // AI credits card — primary display when available
-    const { used, total, resetText } = cu.aiCredits;
-    const creditPct = Math.min(100, Math.round((used / total) * 100));
-    const topColor = getColorForPct(creditPct);
-    const resetLine = resetText || (endDateStr !== '—' ? `Resets on ${endDateStr}` : '');
-    topCardHtml = `
-      <div class="bento-card">
+    if (usedCredits != null && totalCredits != null && totalCredits > 0) {
+      const creditPct = Math.max(0, Math.min(100, Math.round((usedCredits / totalCredits) * 100)));
+      const topColor = getColorForPct(creditPct);
+      const resetLine = cu.aiCredits.resetText || (endDateStr !== '—' ? `Resets on ${endDateStr}` : '');
+      const sparklineHtml = buildSparklineSvg(history, topColor.circle);
+      topCardHtml = `<div class="bento-card">
         <span class="card-label">AI USAGE</span>
-        <span class="weekly-value" style="color: ${topColor.circle}">${used.toLocaleString()} / ${total.toLocaleString()}</span>
-        <div class="progress-bar-container">
-          <div class="progress-bar-fill" style="width: ${creditPct}%; background: ${topColor.bar};"></div>
-        </div>
-        <span class="reset-text">AI credits · ${creditPct}% used${resetLine ? ' · ' + resetLine : ''}</span>
+        <span class="weekly-value" style="color: ${topColor.circle}">${esc(Math.round(usedCredits).toLocaleString())} / ${esc(Math.round(totalCredits).toLocaleString())}</span>
+        ${buildProgressBar(creditPct, 'Copilot AI credits')}
+        <span class="reset-text">${esc(`AI credits · ${creditPct}% used${resetLine ? ' · ' + resetLine : ''}`)}</span>
+        ${sparklineHtml}
       </div>`;
-  } else if (subscriptionCost > 0) {
-    topCardHtml = `
-      <div class="bento-card">
+    } else if (toFinitePct(cu.pct) != null) {
+      const pct = clampPct(cu.pct) ?? 0;
+      const topColor = getColorForPct(pct);
+      const sparklineHtml = buildSparklineSvg(history, topColor.circle);
+      topCardHtml = `<div class="bento-card">
+        <span class="card-label">AI USAGE</span>
+        <span class="weekly-value" style="color: ${topColor.circle}">${pct}%</span>
+        ${buildProgressBar(pct, 'Copilot usage')}
+        <span class="reset-text">Usage reported from GitHub settings</span>
+        ${sparklineHtml}
+      </div>`;
+    } else if ((cu.subscriptionCost || 0) > 0) {
+      topCardHtml = `<div class="bento-card">
         <span class="card-label">AI USAGE</span>
         <span class="weekly-value" style="font-size: 14px; color: var(--label-color);">No credit data yet</span>
-        <span class="reset-text">Visit <a href="https://github.com/settings/billing" target="_blank" style="color:inherit;text-decoration:underline">GitHub billing</a> to load AI credits</span>
+        <span class="reset-text">Visit <a href="https://github.com/settings/billing" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline">GitHub billing</a> to load AI credits</span>
       </div>`;
-  } else {
-    // Free plan — no subscription cost to show usage against
-    topCardHtml = `
-      <div class="bento-card">
+    } else {
+      topCardHtml = `<div class="bento-card">
         <span class="card-label">COPILOT PLAN</span>
         <span class="weekly-value" style="font-size: 18px; color: var(--text-white);">${esc(planType)}</span>
         <span class="reset-text">Free plan · no usage limits</span>
       </div>`;
-  }
+    }
 
-  // Seats card (if present)
-  let seatsHtml = '';
-  if (cu.seats) {
-    const seatTotal = cu.seats.total != null ? cu.seats.total : '?';
-    const seatPct = cu.seats.total ? Math.round((cu.seats.used / cu.seats.total) * 100) : null;
-    const seatColor = seatPct != null ? getColorForPct(seatPct).circle : 'var(--label-color)';
-    const seatOffset = seatPct != null ? (113.1 - (113.1 * Math.min(seatPct, 100)) / 100).toFixed(1) : '113.1';
-    seatsHtml = `
-      <div class="bento-card">
+    const dateSectionHtml = (startDateStr !== '—' || endDateStr !== '—')
+      ? `<div class="plan-dates">
+          <div class="plan-date-col"><span class="date-label">Started</span><span class="date-value">${esc(startDateStr)}</span></div>
+          <div class="plan-date-col"><span class="date-label">Renews</span><span class="date-value">${esc(endDateStr)}</span></div>
+        </div>`
+      : '';
+
+    const planCardHtml = `<div class="bento-card plan-details-card">
+      <span class="card-label">Plan Details</span>
+      <div class="plan-details-content">
+        <div class="plan-info-row">
+          <span class="plan-type-badge ${planBadgeClass}">${esc(planType)}</span>
+          <span class="plan-billing-cycle">${esc(billingText)}</span>
+        </div>
+        ${dateSectionHtml}
+      </div>
+    </div>`;
+
+    if (cu.seats && toFinitePct(cu.seats.used) != null) {
+      const sUsed = Math.round(Number(cu.seats.used));
+      const sTotal = toFinitePct(cu.seats.total);
+      const seatTotalText = sTotal != null ? String(Math.round(sTotal)) : '?';
+      const seatPct = sTotal != null && sTotal > 0 ? Math.max(0, Math.min(100, Math.round((sUsed / sTotal) * 100))) : null;
+      const seatColor = seatPct != null ? getColorForPct(seatPct).circle : 'var(--label-color)';
+      const seatOffset = seatPct != null ? (113.1 - (113.1 * seatPct) / 100).toFixed(1) : '113.1';
+      const seatsHtml = `<div class="bento-card">
         <span class="card-label">Seats</span>
         <div class="circle-card-content">
           <div class="circle-svg-wrap">
-            <svg width="44" height="44" viewBox="0 0 44 44">
+            <svg width="44" height="44" viewBox="0 0 44 44" aria-hidden="true">
               <circle cx="22" cy="22" r="18" fill="none" stroke="var(--circle-empty)" stroke-width="4"/>
-              <circle cx="22" cy="22" r="18" fill="none"
-                stroke="${seatColor}" stroke-width="4" stroke-linecap="round"
-                stroke-dasharray="113.1" stroke-dashoffset="${seatOffset}"/>
+              <circle cx="22" cy="22" r="18" fill="none" stroke="${seatColor}" stroke-width="4" stroke-linecap="round" stroke-dasharray="113.1" stroke-dashoffset="${seatOffset}"/>
             </svg>
-            <div class="circle-text-center" style="font-size: 9px;">${cu.seats.used}/${seatTotal}</div>
+            <div class="circle-text-center">${esc(`${sUsed}/${seatTotalText}`)}</div>
           </div>
           <div class="circle-details">
-            <span class="circle-val-text">${cu.seats.used} / ${seatTotal}</span>
+            <span class="circle-val-text">${esc(`${sUsed} / ${seatTotalText}`)}</span>
             <span class="circle-sub-text">seats used</span>
           </div>
         </div>
       </div>`;
+      return `${topCardHtml}<div class="grid-row">${seatsHtml}${planCardHtml}</div>`;
+    }
+
+    return `${topCardHtml}${planCardHtml}`;
   }
 
-  // Plan details dates section
-  let dateSectionHtml = '';
-  if (startDateStr !== '—' || endDateStr !== '—') {
-    dateSectionHtml = `
-      <div class="plan-dates">
-        <div class="plan-date-col">
-          <span class="date-label">Started</span>
-          <span class="date-value">${startDateStr}</span>
-        </div>
-        <div class="plan-date-col">
-          <span class="date-label">Renews</span>
-          <span class="date-value">${endDateStr}</span>
+  function buildOpenAIBody(service, data, history) {
+    const name = service === 'codex' ? 'Codex' : 'ChatGPT';
+    const usageUrl = service === 'codex' ? 'https://chatgpt.com/codex/settings/usage' : 'https://chatgpt.com/';
+
+    if (!data || data.error === 'LOGIN_REQUIRED') {
+      const message = data?.error === 'LOGIN_REQUIRED'
+        ? 'Sign in to ChatGPT to load usage.'
+        : `No ${name} data found yet.`;
+      return `<div class="bento-card">
+        <div class="empty-view">
+          <span>${esc(message)}</span>
+          <a href="${esc(usageUrl)}" target="_blank" rel="noopener noreferrer">Open ${esc(name)} →</a>
         </div>
       </div>`;
-  }
+    }
 
-  root.innerHTML = `
-    <div class="app-container">
-      <div class="header">
-        <div id="service-toggle-placeholder"></div>
-        <button id="theme-toggle" class="theme-toggle-btn" title="Toggle Theme" aria-label="Toggle Theme"></button>
-      </div>
+    const limits = service === 'codex'
+      ? Object.values(data.limits || {})
+      : (Array.isArray(data.quotas) ? data.quotas : []);
 
-      ${topCardHtml}
-
-      ${cu.seats ? `<div class="grid-row">${seatsHtml}<div class="bento-card plan-details-card">
-        <span class="card-label">Plan Details</span>
-        <div class="plan-details-content">
-          <div class="plan-info-row">
-            <span class="plan-type-badge ${planBadgeClass}">${esc(planType)}</span>
-            <span class="plan-billing-cycle">${billingText}</span>
+    const cards = limits.length
+      ? limits.map((limit, index) => {
+          const pct = clampPct(limit?.utilization);
+          const hasPct = pct != null;
+          const color = getColorForPct(pct ?? 0);
+          const reset = formatResetText(limit?.resetsAt);
+          const used = toFinitePct(limit?.used);
+          const total = toFinitePct(limit?.total);
+          const count = used != null && total != null
+            ? `${Math.round(used).toLocaleString()} / ${Math.round(total).toLocaleString()}`
+            : `${pct}%`;
+          const label = limit?.label || `Limit ${index + 1}`;
+          const spark = index === 0 ? buildSparklineSvg(history, color.circle) : '';
+          return `<div class="bento-card">
+            <span class="card-label">${esc(label)}</span>
+            <span class="weekly-value" style="color: ${color.circle}; font-size: 22px;">${hasPct ? esc(count) : '—'}</span>
+            ${hasPct ? buildProgressBar(pct, label) : ''}
+            <span class="reset-text">${esc(reset ? `Resets in ${reset}` : limit?.exhausted ? 'Limit reached' : 'Reset time unavailable')}</span>
+            ${spark}
+          </div>`;
+        }).join('')
+      : `<div class="bento-card">
+          <div class="empty-view">
+            <span>${esc(service === 'chatgpt' ? 'No measurable ChatGPT quota is exposed for this account. Plan details are still tracked.' : 'Codex usage is not available for this account.')}</span>
+            ${buildSparklineSvg(history, '#5f6af8')}
           </div>
-          ${dateSectionHtml}
+        </div>`;
+
+    let credits = '';
+    if (service === 'codex' && data.credits) {
+      const bal = toFinitePct(data.credits.balance);
+      const value = data.credits.unlimited ? 'Unlimited' : bal != null ? bal.toLocaleString() : 'Available';
+      credits = `<div class="bento-card extra-charges-card">
+        <div class="extra-charges-left">
+          <span class="card-label">Credits</span>
+          <span class="extra-charges-val">${esc(value)}</span>
         </div>
-      </div></div>` : `
-      <div class="bento-card plan-details-card">
-        <span class="card-label">Plan Details</span>
-        <div class="plan-details-content">
-          <div class="plan-info-row">
-            <span class="plan-type-badge ${planBadgeClass}">${esc(planType)}</span>
-            <span class="plan-billing-cycle">${billingText}</span>
-          </div>
-          ${dateSectionHtml}
-        </div>
-      </div>`}
+        <div class="extra-charges-badge">Local account data</div>
+      </div>`;
+    }
 
-      <button class="btn-refresh" id="refresh-btn" type="button">
-        ${refreshIcon} <span>Refresh Copilot Data</span>
-      </button>
-
-      <div class="footer-row">
-        <button class="footer-link" id="settings-btn" type="button">Settings</button>
-        <a class="footer-link" href="https://github.com/settings/billing/ai_usage" target="_blank">Open Billing →</a>
-      </div>
-    </div>`;
-
-  setupThemeToggle();
-  document.getElementById('settings-btn').addEventListener('click', () => chrome.runtime.openOptionsPage());
-  document.getElementById('refresh-btn').addEventListener('click', triggerCopilotRefresh);
-}
-
-function openAIPlanDetails(data) {
-  const plan = data?.plan || {};
-  const type = plan.type || 'Unknown';
-  const planClass = type.toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
-  return `
-    <div class="bento-card plan-details-card">
+    const plan = data.plan || {};
+    const planType = plan.type || 'Unknown';
+    const planClass = sanitizeClassToken(planType, 'unknown');
+    const planCard = `<div class="bento-card plan-details-card">
       <span class="card-label">Plan Details</span>
       <div class="plan-details-content">
         <div class="plan-info-row">
-          <span class="plan-type-badge plan-${planClass}">${esc(type)}</span>
+          <span class="plan-type-badge plan-${planClass}">${esc(planType)}</span>
           <span class="plan-billing-cycle">${plan.workspace ? esc(plan.workspace) : 'Personal workspace'}</span>
         </div>
       </div>
     </div>`;
-}
 
-function openAILimitCard(label, limit) {
-  const pct = Number(limit?.utilization);
-  const hasPct = limit?.utilization != null && Number.isFinite(pct);
-  const safePct = hasPct ? Math.max(0, Math.min(100, Math.round(pct))) : 0;
-  const color = getColorForPct(safePct);
-  const reset = formatResetText(limit?.resetsAt);
-  const count = Number.isFinite(limit?.used) && Number.isFinite(limit?.total)
-    ? `${limit.used.toLocaleString()} / ${limit.total.toLocaleString()}`
-    : `${safePct}%`;
-  return `
-    <div class="bento-card">
-      <span class="card-label">${esc(label)}</span>
-      <span class="weekly-value" style="color: ${color.circle}; font-size: 24px;">${hasPct ? count : '—'}</span>
-      ${hasPct ? `<div class="progress-bar-container"><div class="progress-bar-fill" style="width:${safePct}%;background:${color.bar};"></div></div>` : ''}
-      <span class="reset-text">${reset ? `Resets in ${reset}` : limit?.exhausted ? 'Limit reached' : 'Reset time unavailable'}</span>
-    </div>`;
-}
-
-function triggerOpenAIRefresh(service) {
-  const btn = document.getElementById('refresh-btn');
-  if (!btn || btn.classList.contains('loading')) return;
-  btn.classList.add('loading');
-  btn.innerHTML = `${refreshIcon} <span>Refreshing...</span>`;
-  chrome.runtime.sendMessage({ type: 'TRIGGER_SERVICE_REFRESH', service })
-    .then(response => {
-      if (!response?.success) {
-        btn.innerHTML = `${refreshIcon} <span>${response?.error === 'PAGE_REQUIRED' ? 'Open ChatGPT first' : 'Failed to refresh'}</span>`;
-        setTimeout(() => {
-          btn.classList.remove('loading');
-          btn.innerHTML = `${refreshIcon} <span>Refresh ${service === 'codex' ? 'Codex' : 'ChatGPT'} Data</span>`;
-        }, 1800);
-      } else {
-        btn.classList.remove('loading');
-        btn.innerHTML = `${refreshIcon} <span>Refresh ${service === 'codex' ? 'Codex' : 'ChatGPT'} Data</span>`;
-      }
-    })
-    .catch(() => {
-      btn.classList.remove('loading');
-      btn.innerHTML = `${refreshIcon} <span>Failed to refresh</span>`;
-    });
-}
-
-function renderOpenAIDashboard(service, data) {
-  const root = document.getElementById('root');
-  const name = service === 'codex' ? 'Codex' : 'ChatGPT';
-  const usageUrl = service === 'codex' ? 'https://chatgpt.com/codex/settings/usage' : 'https://chatgpt.com/';
-
-  if (!data || data.error === 'LOGIN_REQUIRED') {
-    const message = data?.error === 'LOGIN_REQUIRED' ? 'Sign in to ChatGPT to load usage.' : `No ${name} data found yet.`;
-    root.innerHTML = `
-      <div class="app-container">
-        <div class="header"><div id="service-toggle-placeholder"></div><button id="theme-toggle" class="theme-toggle-btn" title="Toggle Theme"></button></div>
-        <div class="bento-card"><div class="empty-view"><span>${message}</span><a href="${usageUrl}" target="_blank">Open ${name} →</a></div></div>
-        <button class="btn-refresh" id="refresh-btn" type="button">${refreshIcon} <span>Refresh ${name} Data</span></button>
-        <div class="footer-row"><button class="footer-link" id="settings-btn" type="button">Settings</button><a class="footer-link" href="${usageUrl}" target="_blank">Open ${name} →</a></div>
-      </div>`;
-  } else {
-    const limits = service === 'codex'
-      ? Object.values(data.limits || {})
-      : (data.quotas || []);
-    const cards = limits.length
-      ? limits.map((limit, index) => openAILimitCard(limit.label || `Limit ${index + 1}`, limit)).join('')
-      : `<div class="bento-card"><div class="empty-view"><span>${service === 'chatgpt' ? 'No measurable ChatGPT quota is exposed for this account. Plan details are still tracked.' : 'Codex usage is not available for this account.'}</span></div></div>`;
-    let credits = '';
-    if (service === 'codex' && data.credits) {
-      const value = data.credits.unlimited ? 'Unlimited' : data.credits.balance != null ? data.credits.balance.toLocaleString() : 'Available';
-      credits = `<div class="bento-card extra-charges-card"><div class="extra-charges-left"><span class="card-label">Credits</span><span class="extra-charges-val">${esc(value)}</span></div><div class="extra-charges-badge">Local account data</div></div>`;
-    }
-    root.innerHTML = `
-      <div class="app-container">
-        <div class="header"><div id="service-toggle-placeholder"></div><button id="theme-toggle" class="theme-toggle-btn" title="Toggle Theme"></button></div>
-        ${cards}${credits}${openAIPlanDetails(data)}
-        <button class="btn-refresh" id="refresh-btn" type="button">${refreshIcon} <span>Refresh ${name} Data</span></button>
-        <div class="footer-row"><button class="footer-link" id="settings-btn" type="button">Settings</button><a class="footer-link" href="${usageUrl}" target="_blank">Open ${name} →</a></div>
-      </div>`;
-  }
-  setupThemeToggle();
-  document.getElementById('settings-btn').addEventListener('click', () => chrome.runtime.openOptionsPage());
-  document.getElementById('refresh-btn').addEventListener('click', () => triggerOpenAIRefresh(service));
-}
-
-function renderUI(activeService, usage, copilotUsage, showCopilot, usageByService = {}, showChatGPT = true, showCodex = true, extra = {}) {
-  const copilotEnabled = showCopilot !== false;
-  const chatgptEnabled = showChatGPT !== false;
-  const codexEnabled = showCodex !== false;
-  const enabled = ['claude'];
-  if (chatgptEnabled) enabled.push('chatgpt');
-  if (codexEnabled) enabled.push('codex');
-  if (copilotEnabled) enabled.push('copilot');
-  const svc = enabled.includes(activeService) ? activeService : 'claude';
-  const services = {
-    claude: usageByService.claude || usage,
-    chatgpt: usageByService.chatgpt,
-    codex: usageByService.codex,
-    copilot: usageByService.copilot || copilotUsage,
-  };
-
-  if (svc === 'copilot') {
-    renderCopilotDashboard(services.copilot);
-  } else if (svc === 'chatgpt' || svc === 'codex') {
-    renderOpenAIDashboard(svc, services[svc]);
-  } else {
-    renderClaudeDashboard(services.claude, {
-      defaultHero: extra.defaultHero || 'session',
-      history: extra.usageHistory?.claude || [],
-    });
+    return `${cards}${credits}${planCard}`;
   }
 
-  // Insert toggle switch into placeholder (both dashboards render one)
-  const placeholder = document.getElementById('service-toggle-placeholder');
-  if (placeholder) {
-    const toggle = document.createElement('div');
-    toggle.className = 'service-toggle';
-    toggle.innerHTML = enabled.map(service => {
-      const labels = { claude: 'Claude', chatgpt: 'ChatGPT', codex: 'Codex', copilot: 'Copilot' };
-      return `<button class="service-btn ${svc === service ? 'active' : ''}" id="btn-${service}">${labels[service]}</button>`;
-    }).join('');
-    placeholder.replaceWith(toggle);
+  function triggerServiceRefresh(service) {
+    if (isRefreshing) return;
+    isRefreshing = true;
+    lastErrorMessage = '';
+    renderFromStorage();
 
-    document.getElementById('btn-claude').addEventListener('click', () => {
-      chrome.storage.local.set({ activeService: 'claude' });
-    });
-    enabled.filter(service => service !== 'claude').forEach(service => {
-      document.getElementById(`btn-${service}`).addEventListener('click', () => chrome.storage.local.set({ activeService: service }));
-    });
-  }
-}
-
-let _renderTimer = null;
-const POPUP_KEYS = ['usage', 'copilotUsage', 'usageByService', 'activeService', 'theme', 'showCopilot', 'showChatGPT', 'showCodex', 'defaultHero', 'usageHistory'];
-
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== 'local') return;
-  if (changes.usage || changes.copilotUsage || changes.usageByService || changes.activeService || changes.showCopilot || changes.showChatGPT || changes.showCodex || changes.defaultHero || changes.usageHistory) {
-    clearTimeout(_renderTimer);
-    _renderTimer = setTimeout(() => {
-      chrome.storage.local.get(POPUP_KEYS, (data) => {
-        renderUI(data.activeService || 'claude', data.usage, data.copilotUsage, data.showCopilot, data.usageByService, data.showChatGPT, data.showCodex, data);
+    chrome.runtime.sendMessage({ type: 'TRIGGER_SERVICE_REFRESH', service })
+      .then((response) => {
+        isRefreshing = false;
+        if (!response || !response.success) {
+          if (response?.error === 'PAGE_REQUIRED') {
+            const target = service === 'copilot' ? 'GitHub Copilot settings' : 'ChatGPT';
+            showErrorBanner(`Open a ${target} tab first to refresh this service.`);
+          } else if (response?.error === 'LOGIN_REQUIRED') {
+            showErrorBanner('Sign in to the service in your browser and try again.');
+          } else {
+            showErrorBanner(`Failed to refresh ${SERVICE_LABELS[service] || service} usage.`);
+          }
+          return;
+        }
+        renderFromStorage();
+      })
+      .catch(() => {
+        isRefreshing = false;
+        showErrorBanner(`Could not contact background worker for ${SERVICE_LABELS[service] || service}.`);
       });
-    }, 150);
   }
-});
 
-// Initial draw
-chrome.storage.local.get(POPUP_KEYS, (data) => {
-  if (data.theme === 'light') {
-    document.body.classList.add('light-theme');
-  } else {
-    document.body.classList.remove('light-theme');
+  function bindTablistEvents(enabled) {
+    const tablist = document.querySelector('.service-toggle');
+    if (!tablist) return;
+
+    tablist.querySelectorAll('.service-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const svc = btn.getAttribute('data-service');
+        if (svc) {
+          lastErrorMessage = '';
+          chrome.storage.local.set({ activeService: svc });
+        }
+      });
+    });
+
+    tablist.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') return;
+      const buttons = Array.from(tablist.querySelectorAll('.service-btn'));
+      if (!buttons.length) return;
+      const currentIdx = buttons.indexOf(document.activeElement);
+      let nextIdx = currentIdx;
+      if (e.key === 'ArrowRight') nextIdx = (currentIdx + 1) % buttons.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (currentIdx - 1 + buttons.length) % buttons.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = buttons.length - 1;
+      e.preventDefault();
+      buttons[nextIdx].focus();
+      const targetSvc = buttons[nextIdx].getAttribute('data-service');
+      if (targetSvc && enabled.includes(targetSvc)) {
+        chrome.storage.local.set({ activeService: targetSvc });
+      }
+    });
   }
-  renderUI(data.activeService || 'claude', data.usage, data.copilotUsage, data.showCopilot, data.usageByService, data.showChatGPT, data.showCodex, data);
-});
 
-// Keyboard shortcuts: 1-4 switch service tabs, r refresh active tab, t toggle theme
-document.addEventListener('keydown', (e) => {
-  const tag = e.target?.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  function renderUI(data) {
+    const root = document.getElementById('root');
+    if (!root) return;
 
-  const key = e.key.toLowerCase();
-  if (key === 'r') {
-    document.getElementById('refresh-btn')?.click();
-  } else if (key === 't') {
-    document.getElementById('theme-toggle')?.click();
-  } else if (['1', '2', '3', '4'].includes(key)) {
-    const btns = document.querySelectorAll('.service-btn');
-    const target = btns[Number(key) - 1];
-    if (target) target.click();
+    const prevScroll = document.documentElement.scrollTop || document.body.scrollTop || 0;
+    const prevFocusId = document.activeElement?.id || null;
+
+    const theme = data.theme === 'light' ? 'light' : 'dark';
+    document.body.classList.toggle('light-theme', theme === 'light');
+
+    const enabled = ['claude'];
+    if (data.showChatGPT !== false) enabled.push('chatgpt');
+    if (data.showCodex !== false) enabled.push('codex');
+    if (data.showCopilot !== false) enabled.push('copilot');
+
+    const svc = enabled.includes(data.activeService) ? data.activeService : 'claude';
+    const usageByService = {
+      claude: data.usageByService?.claude || data.usage || null,
+      chatgpt: data.usageByService?.chatgpt || null,
+      codex: data.usageByService?.codex || null,
+      copilot: data.usageByService?.copilot || data.copilotUsage || null,
+    };
+    const historyByService = data.usageHistory && typeof data.usageHistory === 'object' ? data.usageHistory : {};
+
+    let bodyHtml = '';
+    let footerUrl = 'https://claude.ai';
+    let footerLabel = 'Open Claude';
+    let refreshLabel = 'Refresh Usage Data';
+
+    if (svc === 'copilot') {
+      bodyHtml = buildCopilotBody(usageByService.copilot, historyByService.copilot || []);
+      footerUrl = 'https://github.com/settings/billing/ai_usage';
+      footerLabel = 'Open Billing';
+      refreshLabel = 'Refresh Copilot Data';
+    } else if (svc === 'chatgpt' || svc === 'codex') {
+      const name = svc === 'codex' ? 'Codex' : 'ChatGPT';
+      bodyHtml = buildOpenAIBody(svc, usageByService[svc], historyByService[svc] || []);
+      footerUrl = svc === 'codex' ? 'https://chatgpt.com/codex/settings/usage' : 'https://chatgpt.com/';
+      footerLabel = `Open ${name}`;
+      refreshLabel = `Refresh ${name} Data`;
+    } else {
+      bodyHtml = buildClaudeBody(usageByService.claude, {
+        defaultHero: data.defaultHero || 'session',
+        history: historyByService.claude || [],
+      });
+    }
+
+    const bannerHtml = lastErrorMessage
+      ? `<div class="status-banner" role="alert">${esc(lastErrorMessage)}</div>`
+      : '';
+    const spendHtml = buildSpendSummaryHtml(usageByService, data);
+    const ts = usageByService[svc]?.ts || null;
+
+    root.innerHTML = `<div class="app-container">
+      ${buildHeaderHtml(enabled, svc, theme)}
+      ${bannerHtml}
+      ${bodyHtml}
+      ${spendHtml}
+      ${buildRefreshButtonHtml(refreshLabel)}
+      ${buildFooterHtml(footerUrl, footerLabel, ts)}
+    </div>`;
+
+    bindTablistEvents(enabled);
+
+    document.getElementById('theme-toggle')?.addEventListener('click', () => {
+      const nextTheme = theme === 'light' ? 'dark' : 'light';
+      chrome.storage.local.set({ theme: nextTheme }, () => renderFromStorage());
+    });
+    document.getElementById('settings-btn')?.addEventListener('click', () => {
+      chrome.runtime.openOptionsPage();
+    });
+    document.getElementById('refresh-btn')?.addEventListener('click', () => triggerServiceRefresh(svc));
+
+    if (prevScroll > 0) {
+      document.body.scrollTop = prevScroll;
+      document.documentElement.scrollTop = prevScroll;
+    }
+    if (prevFocusId) {
+      const el = document.getElementById(prevFocusId);
+      if (el && typeof el.focus === 'function') el.focus();
+    }
   }
-});
+
+  function renderFromStorage() {
+    chrome.storage.local.get(POPUP_KEYS, (data) => renderUI(data || {}));
+  }
+
+  let renderTimer = null;
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local') return;
+    if (POPUP_KEYS.some((key) => Boolean(changes[key]))) {
+      clearTimeout(renderTimer);
+      renderTimer = setTimeout(renderFromStorage, 120);
+    }
+  });
+
+  // Initial draw
+  renderFromStorage();
+
+  // Keyboard shortcuts: 1-4 switch service tabs, r refresh active tab, t toggle theme
+  document.addEventListener('keydown', (e) => {
+    const tag = e.target?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+    const key = e.key.toLowerCase();
+    if (key === 'r') {
+      document.getElementById('refresh-btn')?.click();
+    } else if (key === 't') {
+      document.getElementById('theme-toggle')?.click();
+    } else if (['1', '2', '3', '4'].includes(key)) {
+      const btns = document.querySelectorAll('.service-btn');
+      const target = btns[Number(key) - 1];
+      if (target) target.click();
+    }
+  });
+})();

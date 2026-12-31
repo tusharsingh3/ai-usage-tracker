@@ -8,3 +8,7 @@ __pycache__/
 
 # macOS system files
 .DS_Store
+
+# Build / package artifacts
+dist/
+node_modules/
