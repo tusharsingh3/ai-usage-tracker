@@ -2,177 +2,421 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>AI Usage Tracker — Settings</title>
   <style>
+    @font-face {
+      font-family: 'Outfit';
+      font-style: normal;
+      font-weight: 300 700;
+      font-display: swap;
+      src: url('fonts/outfit-latin-ext.woff2') format('woff2');
+      unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+    }
+    @font-face {
+      font-family: 'Outfit';
+      font-style: normal;
+      font-weight: 300 700;
+      font-display: swap;
+      src: url('fonts/outfit-latin.woff2') format('woff2');
+      unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+    }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
+      color-scheme: dark;
       --bg-color: #121110;
+      --card-bg: #181615;
       --text-color: #f5f2eb;
-      --border-color: #282523;
+      --border-color: #332f2c;
       --select-bg: #1c1a19;
       --title-color: #ffffff;
-      --sub-color: #968f89;
+      --sub-color: #b0a8a0;
+      --danger-color: #ff9c9b;
+      --success-color: #5cd4a6;
     }
     body.light-theme {
+      color-scheme: light;
       --bg-color: #f9f8f6;
+      --card-bg: #ffffff;
       --text-color: #1c1a19;
-      --border-color: #e5e2de;
-      --select-bg: #fff;
+      --border-color: #d6d2cc;
+      --select-bg: #ffffff;
       --title-color: #121110;
-      --sub-color: #706a65;
+      --sub-color: #59544f;
+      --danger-color: #b42318;
+      --success-color: #0e6f52;
     }
     body {
-      width: 360px;
+      width: 100%;
+      max-width: 520px;
       margin: 0 auto;
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      font-family: 'Outfit', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
       color: var(--text-color);
       background: var(--bg-color);
       font-size: 13px;
-      padding: 20px;
-      transition: background-color 0.3s, color 0.3s;
+      padding: 24px 20px 40px;
+      transition: background-color 0.25s, color 0.25s;
     }
-    h1 { font-size: 15px; font-weight: 600; margin-bottom: 4px; color: var(--title-color); }
-    .sub { font-size: 11px; color: var(--sub-color); margin-bottom: 18px; }
-    .field { margin-bottom: 14px; }
-    label { display: block; font-size: 12px; color: var(--sub-color); margin-bottom: 6px; }
-    select {
-      width: 100%;
-      padding: 7px 8px;
+    :focus-visible {
+      outline: 2px solid #5f6af8;
+      outline-offset: 2px;
+      border-radius: 4px;
+    }
+    .page-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    h1 { font-size: 18px; font-weight: 600; margin-bottom: 4px; color: var(--title-color); }
+    .sub { font-size: 12px; color: var(--sub-color); }
+    .theme-btn {
+      padding: 6px 10px;
+      font-size: 12px;
+      font-family: inherit;
+      border: 1px solid var(--border-color);
+      border-radius: 6px;
+      background: var(--select-bg);
+      color: var(--text-color);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .card {
+      background: var(--card-bg);
+      border: 1px solid var(--border-color);
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin-bottom: 14px;
+    }
+    fieldset {
+      border: none;
+      margin: 0;
+      padding: 0;
+    }
+    legend, .section-title {
+      font-weight: 600;
       font-size: 13px;
+      color: var(--title-color);
+      margin-bottom: 10px;
+      display: block;
+    }
+    .field { margin-bottom: 12px; }
+    .field:last-child { margin-bottom: 0; }
+    label {
+      display: block;
+      font-size: 12px;
+      color: var(--sub-color);
+      margin-bottom: 6px;
+    }
+    .checkbox-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .checkbox-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--text-color);
+      cursor: pointer;
+      font-size: 13px;
+      margin-bottom: 0;
+    }
+    .time-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .time-sep { font-size: 12px; color: var(--sub-color); }
+    .hint { font-size: 11px; color: var(--sub-color); margin-top: 6px; }
+    .hint.warn { color: var(--danger-color); }
+    select, input[type="time"], input[type="number"], input[type="text"] {
+      width: 100%;
+      padding: 7px 9px;
+      font-size: 13px;
+      font-family: inherit;
       border: 1px solid var(--border-color);
       border-radius: 6px;
       background: var(--select-bg);
       color: var(--text-color);
     }
+    select:disabled, input:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    .time-row input[type="time"] { flex: 1; }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    .btn-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      flex: 1;
+      min-width: 120px;
+      padding: 8px 10px;
+      font-size: 12px;
+      font-family: inherit;
+      border: 1px solid var(--border-color);
+      border-radius: 6px;
+      background: var(--select-bg);
+      color: var(--text-color);
+      cursor: pointer;
+    }
+    .btn.danger { color: var(--danger-color); }
+    .badge-beta {
+      display: inline-block;
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      background: #b84a32;
+      color: #ffffff;
+      border-radius: 3px;
+      padding: 1px 5px;
+      vertical-align: middle;
+      margin-left: 4px;
+    }
+    .adapter-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--sub-color);
+    }
+    .adapter-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 8px;
+      border: 1px solid var(--border-color);
+      border-radius: 6px;
+    }
+    .adapter-item strong { color: var(--text-color); font-weight: 500; }
+    .adapter-tag {
+      font-size: 10px;
+      text-transform: uppercase;
+      padding: 2px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--border-color);
+    }
     .saved {
-      font-size: 11px;
-      color: #1D9E75;
-      margin-top: 8px;
-      height: 14px;
+      font-size: 12px;
+      color: var(--success-color);
+      margin-top: 10px;
+      min-height: 18px;
       opacity: 0;
-      transition: opacity .15s ease;
+      transition: opacity 0.15s ease;
     }
     .saved.show { opacity: 1; }
+    .saved.error { color: var(--danger-color); }
+    .hidden { display: none; }
+    @media (max-width: 420px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 0.01ms !important; }
+    }
   </style>
 </head>
 <body>
-  <h1>AI Usage Tracker — Settings</h1>
-  <div class="sub">Configure how often usage is automatically refreshed.</div>
-
-  <div class="field">
-    <label for="interval">Auto-refresh interval</label>
-    <select id="interval">
-      <option value="5">Every 5 minutes</option>
-      <option value="10">Every 10 minutes</option>
-      <option value="15">Every 15 minutes</option>
-      <option value="20">Every 20 minutes</option>
-      <option value="25">Every 25 minutes</option>
-      <option value="30">Every 30 minutes</option>
-    </select>
-  </div>
-
-  <div class="field" style="margin-top: 20px;">
-    <label style="font-weight: 600; font-size: 13px; color: var(--title-color); margin-bottom: 8px;">Push Notifications</label>
-    <div style="display: flex; flex-direction: column; gap: 8px;">
-      <label style="display: flex; align-items: center; gap: 8px; color: var(--text-color); cursor: pointer; font-size: 13px; margin-bottom: 0;">
-        <input type="checkbox" id="notify-50">
-        <span>Notify when any measurable limit crosses 50%</span>
-      </label>
-      <label style="display: flex; align-items: center; gap: 8px; color: var(--text-color); cursor: pointer; font-size: 13px; margin-bottom: 0;">
-        <input type="checkbox" id="notify-80">
-        <span>Notify when any measurable limit crosses 80%</span>
-      </label>
-      <label style="display: flex; align-items: center; gap: 8px; color: var(--text-color); cursor: pointer; font-size: 13px; margin-bottom: 0;">
-        <input type="checkbox" id="notify-100">
-        <span>Notify when any limit is reached (100%)</span>
-      </label>
+  <header class="page-header">
+    <div>
+      <h1>AI Usage Tracker — Settings</h1>
+      <p class="sub">Configure refresh intervals, alerts, history retention, budgets, and integrations.</p>
     </div>
-  </div>
+    <button type="button" id="theme-toggle" class="theme-btn" aria-label="Toggle color theme">Theme</button>
+  </header>
 
-  <div class="field" style="margin-top: 20px;">
-    <label style="font-weight: 600; font-size: 13px; color: var(--title-color); margin-bottom: 8px;">Integrations</label>
-    <div style="display: flex; flex-direction: column; gap: 8px;">
-      <label style="display: flex; align-items: center; gap: 8px; color: var(--text-color); cursor: pointer; font-size: 13px; margin-bottom: 0;">
-        <input type="checkbox" id="show-chatgpt">
-        <span>Show ChatGPT tab</span>
-      </label>
-      <label style="display: flex; align-items: center; gap: 8px; color: var(--text-color); cursor: pointer; font-size: 13px; margin-bottom: 0;">
-        <input type="checkbox" id="show-codex">
-        <span>Show Codex tab</span>
-      </label>
-      <label style="display: flex; align-items: center; gap: 8px; color: var(--text-color); cursor: pointer; font-size: 13px; margin-bottom: 0;">
-        <input type="checkbox" id="show-copilot">
-        <span>Show GitHub Copilot tab <span style="display:inline-block;font-size:9px;font-weight:600;letter-spacing:0.03em;text-transform:uppercase;background:#e58c77;color:#fff;border-radius:3px;padding:1px 4px;vertical-align:middle;">beta</span></span>
-      </label>
+  <section class="card">
+    <div class="field">
+      <label for="interval">Auto-refresh interval</label>
+      <select id="interval">
+        <option value="5">Every 5 minutes</option>
+        <option value="10">Every 10 minutes</option>
+        <option value="15">Every 15 minutes</option>
+        <option value="20">Every 20 minutes</option>
+        <option value="25">Every 25 minutes</option>
+        <option value="30">Every 30 minutes</option>
+      </select>
     </div>
-  </div>
-
-  <div class="field" style="margin-top: 20px;">
-    <label for="badge-service">Toolbar badge service</label>
-    <select id="badge-service">
-      <option value="highest">Highest enabled usage</option>
-      <option value="active">Active popup tab</option>
-      <option value="claude">Claude</option>
-      <option value="chatgpt">ChatGPT</option>
-      <option value="codex">Codex</option>
-      <option value="copilot">GitHub Copilot</option>
-    </select>
-  </div>
-
-  <div class="field">
-    <label for="badge-metric">Toolbar badge metric</label>
-    <select id="badge-metric">
-      <option value="highest">Highest limit</option>
-      <option value="session">Session limit only</option>
-      <option value="weekly">Weekly limit only</option>
-    </select>
-  </div>
-
-  <div class="field">
-    <label for="default-hero">Default Claude hero card</label>
-    <select id="default-hero">
-      <option value="session">Session limit (default)</option>
-      <option value="weekly">Weekly limit</option>
-      <option value="highest">Highest limit</option>
-    </select>
-  </div>
-
-  <div class="field">
-    <label style="display: flex; align-items: center; gap: 8px; color: var(--text-color); cursor: pointer; font-size: 13px; margin-bottom: 0;">
-      <input type="checkbox" id="notify-reset">
-      <span>Notify when a limit resets back to low usage</span>
-    </label>
-  </div>
-
-  <div class="field" style="margin-top: 16px;">
-    <label style="display: flex; align-items: center; gap: 8px; color: var(--text-color); cursor: pointer; font-size: 13px; margin-bottom: 8px;">
-      <input type="checkbox" id="quiet-hours-enabled">
-      <span>Quiet hours (mute notifications overnight)</span>
-    </label>
-    <div style="display: flex; align-items: center; gap: 8px;">
-      <input type="time" id="quiet-start" value="22:00" style="flex:1; padding:6px 8px; font-size:12px; border:1px solid var(--border-color); border-radius:6px; background:var(--select-bg); color:var(--text-color);">
-      <span style="font-size:11px; color:var(--sub-color);">to</span>
-      <input type="time" id="quiet-end" value="08:00" style="flex:1; padding:6px 8px; font-size:12px; border:1px solid var(--border-color); border-radius:6px; background:var(--select-bg); color:var(--text-color);">
+    <div class="field">
+      <label for="badge-service">Toolbar badge service</label>
+      <select id="badge-service">
+        <option value="highest">Highest enabled usage</option>
+        <option value="active">Active popup tab</option>
+        <option value="claude">Claude</option>
+        <option value="chatgpt">ChatGPT</option>
+        <option value="codex">Codex</option>
+        <option value="copilot">GitHub Copilot</option>
+      </select>
     </div>
-  </div>
+    <div class="grid-2">
+      <div class="field">
+        <label for="badge-metric">Toolbar badge metric</label>
+        <select id="badge-metric">
+          <option value="highest">Highest limit</option>
+          <option value="session">Session limit only</option>
+          <option value="weekly">Weekly limit only</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="default-hero">Default Claude hero card</label>
+        <select id="default-hero">
+          <option value="session">Session limit (default)</option>
+          <option value="weekly">Weekly limit</option>
+          <option value="highest">Highest limit</option>
+        </select>
+      </div>
+    </div>
+    <div class="field hidden" id="claude-org-field">
+      <label for="claude-org-select">Preferred Claude organization</label>
+      <select id="claude-org-select">
+        <option value="">Auto-select highest tier</option>
+      </select>
+    </div>
+  </section>
 
-  <div class="field" style="margin-top: 14px;">
-    <button type="button" id="test-notification" style="width:100%; padding:7px 8px; font-size:12px; border:1px solid var(--border-color); border-radius:6px; background:var(--select-bg); color:var(--text-color); cursor:pointer;">Send test notification</button>
-  </div>
+  <section class="card">
+    <fieldset>
+      <legend>Integrations</legend>
+      <div class="checkbox-list">
+        <label class="checkbox-row" for="show-chatgpt">
+          <input type="checkbox" id="show-chatgpt">
+          <span>Show ChatGPT tab</span>
+        </label>
+        <label class="checkbox-row" for="show-codex">
+          <input type="checkbox" id="show-codex">
+          <span>Show Codex tab</span>
+        </label>
+        <label class="checkbox-row" for="show-copilot">
+          <input type="checkbox" id="show-copilot">
+          <span>Show GitHub Copilot tab <span class="badge-beta">beta</span></span>
+        </label>
+      </div>
+    </fieldset>
+  </section>
 
-  <div class="field" style="margin-top: 16px; display: flex; gap: 8px;">
-    <button type="button" id="export-history-csv" style="flex:1; padding:7px 8px; font-size:12px; border:1px solid var(--border-color); border-radius:6px; background:var(--select-bg); color:var(--text-color); cursor:pointer;">Export history CSV</button>
-    <button type="button" id="clear-history" style="flex:1; padding:7px 8px; font-size:12px; border:1px solid var(--border-color); border-radius:6px; background:var(--select-bg); color:#E24B4A; cursor:pointer;">Clear history</button>
-  </div>
+  <section class="card">
+    <fieldset>
+      <legend>Notifications &amp; Quiet Hours</legend>
+      <div class="checkbox-list field">
+        <label class="checkbox-row" for="notify-50">
+          <input type="checkbox" id="notify-50">
+          <span>Notify when any measurable limit crosses 50%</span>
+        </label>
+        <label class="checkbox-row" for="notify-80">
+          <input type="checkbox" id="notify-80">
+          <span>Notify when any measurable limit crosses 80%</span>
+        </label>
+        <label class="checkbox-row" for="notify-100">
+          <input type="checkbox" id="notify-100">
+          <span>Notify when any limit is reached (100%)</span>
+        </label>
+        <label class="checkbox-row" for="notify-reset">
+          <input type="checkbox" id="notify-reset">
+          <span>Notify when a limit resets back to low usage</span>
+        </label>
+      </div>
+      <div class="field">
+        <label for="custom-thresholds">Custom alert thresholds (optional, comma-separated 1–100)</label>
+        <input type="text" id="custom-thresholds" placeholder="e.g. 50, 80, 95">
+      </div>
+      <div class="field">
+        <label class="checkbox-row" for="quiet-hours-enabled">
+          <input type="checkbox" id="quiet-hours-enabled">
+          <span>Quiet hours (mute notifications overnight)</span>
+        </label>
+        <div class="time-row">
+          <input type="time" id="quiet-start" value="22:00" aria-label="Quiet hours start time">
+          <span class="time-sep">to</span>
+          <input type="time" id="quiet-end" value="08:00" aria-label="Quiet hours end time">
+        </div>
+        <div id="quiet-hours-warning" class="hint warn hidden">Start and end times are identical — quiet hours will never mute alerts.</div>
+      </div>
+      <div class="field">
+        <button type="button" id="test-notification" class="btn">Send test notification</button>
+      </div>
+    </fieldset>
+  </section>
 
-  <div class="field" style="margin-top: 12px; display: flex; gap: 8px;">
-    <button type="button" id="export-settings" style="flex:1; padding:7px 8px; font-size:12px; border:1px solid var(--border-color); border-radius:6px; background:var(--select-bg); color:var(--text-color); cursor:pointer;">Export settings</button>
-    <button type="button" id="import-settings" style="flex:1; padding:7px 8px; font-size:12px; border:1px solid var(--border-color); border-radius:6px; background:var(--select-bg); color:var(--text-color); cursor:pointer;">Import settings</button>
-    <input type="file" id="import-file" accept="application/json" style="display:none">
-  </div>
+  <section class="card">
+    <fieldset>
+      <legend>Monthly AI Spend &amp; Budget Alerts</legend>
+      <div class="field">
+        <label class="checkbox-row" for="budget-alerts-enabled">
+          <input type="checkbox" id="budget-alerts-enabled">
+          <span>Notify when estimated monthly AI spend reaches budget</span>
+        </label>
+      </div>
+      <div class="grid-2 field">
+        <div>
+          <label for="monthly-budget">Monthly budget (USD)</label>
+          <input type="number" id="monthly-budget" min="0" step="1" placeholder="e.g. 100">
+        </div>
+        <div>
+          <label for="cost-claude">Claude plan override ($/mo)</label>
+          <input type="number" id="cost-claude" min="0" step="1" placeholder="Auto">
+        </div>
+      </div>
+      <div class="grid-2">
+        <div>
+          <label for="cost-chatgpt">ChatGPT/Codex override ($/mo)</label>
+          <input type="number" id="cost-chatgpt" min="0" step="1" placeholder="Auto">
+        </div>
+        <div>
+          <label for="cost-copilot">Copilot override ($/mo)</label>
+          <input type="number" id="cost-copilot" min="0" step="1" placeholder="Auto">
+        </div>
+      </div>
+      <p class="hint">Estimated spend combines plan tiers plus reported Claude extra charges and Copilot metered spend.</p>
+    </fieldset>
+  </section>
 
-  <div class="saved" id="saved">Saved</div>
+  <section class="card">
+    <fieldset>
+      <legend>History, Sync &amp; Data</legend>
+      <div class="field">
+        <label for="history-retention">Usage history retention</label>
+        <select id="history-retention">
+          <option value="7">7 days</option>
+          <option value="30">30 days (default)</option>
+          <option value="90">90 days (downsampled)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label class="checkbox-row" for="storage-sync-enabled">
+          <input type="checkbox" id="storage-sync-enabled">
+          <span>Sync settings across Chrome profiles (usage data always stays local)</span>
+        </label>
+      </div>
+      <div class="btn-row field">
+        <button type="button" id="export-history-csv" class="btn">Export history CSV</button>
+        <button type="button" id="export-history-json" class="btn">Export history JSON</button>
+        <button type="button" id="clear-history" class="btn danger">Clear history</button>
+      </div>
+      <div class="btn-row">
+        <button type="button" id="export-settings" class="btn">Export settings</button>
+        <button type="button" id="import-settings" class="btn">Import settings</button>
+        <input type="file" id="import-file" accept="application/json" class="hidden">
+      </div>
+    </fieldset>
+  </section>
 
+  <section class="card">
+    <span class="section-title">Upcoming Provider Adapters</span>
+    <div id="roadmap-adapters" class="adapter-list"></div>
+  </section>
+
+  <div class="saved" id="saved" role="status" aria-live="polite">Saved</div>
+
+  <script src="shared.js"></script>
+  <script src="providers.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

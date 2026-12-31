@@ -1,0 +1,14 @@
+{
+  "name": "ai-usage-tracker",
+  "version": "1.4.0",
+  "private": true,
+  "description": "Chrome MV3 extension tracking Claude, ChatGPT, Codex, and GitHub Copilot usage locally.",
+  "scripts": {
+    "check": "node --check shared.js && node --check providers.js && node --check background.js && node --check content.js && node --check content_github.js && node --check content_openai.js && node --check popup.js && node --check options.js && node --check scripts/package.mjs",
+    "test": "node --test",
+    "package": "node scripts/package.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

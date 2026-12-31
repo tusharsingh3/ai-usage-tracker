@@ -1,8 +1,33 @@
-// background.js — service worker. Stores usage, updates the badge,
-// schedules refresh/reset alarms, and fires notifications.
+// background.js — MV3 service worker. Uses serialized storage queue,
+// idempotent cold-start hydration, strict sender auth, background-first
+// Claude/OpenAI/Codex fetching, notifications, and budget alerts.
 
-const DEFAULT_REFRESH_MINUTES = 15;
+importScripts('shared.js', 'providers.js');
+
+const {
+  DEFAULT_REFRESH_MINUTES,
+  DEFAULT_RETENTION_DAYS,
+  SERVICE_IDS,
+  SERVICE_LABELS,
+  SETTINGS_KEYS,
+  toFinitePct,
+  clampPct,
+  formatResetText,
+  formatToolbarTime,
+  isWithinQuietHours,
+  stripDebugOrg,
+  selectClaudeOrgAndPlan,
+  shouldAppendHistoryPoint,
+  pruneAndDownsampleHistory,
+  isAllowedMessageSender,
+  isValidUsagePayload,
+  getThresholdsForService,
+  estimateMonthlySpend,
+  createStorageQueue,
+} = globalThis.AIUsageShared;
+
 const ENABLE_AUTO_FETCH = true;
+const storageQueue = createStorageQueue();
 
 let usageByService = {
   claude: null,
@@ -10,41 +35,67 @@ let usageByService = {
   codex: null,
   copilot: null,
 };
+let hydrationPromise = null;
 
-function getBadgeColor(pct) {
-  if (pct < 50) return '#1D9E75';  // green
-  if (pct < 80) return '#BA7517';  // amber
-  return '#E24B4A';                // red
+function storageGet(keys) {
+  return new Promise((resolve) => {
+    chrome.storage.local.get(keys, (data) => resolve(data || {}));
+  });
 }
 
-function formatToolbarTime(resetsAt) {
-  if (!resetsAt) return null;
-  const rawDiff = new Date(resetsAt).getTime() - Date.now();
-  if (rawDiff <= 0) return null;
-  
-  // Round to nearest minute to prevent off-by-one errors from millisecond diffs
-  const diff = Math.round(rawDiff / 60000) * 60000;
-  if (diff <= 0) return null;
-  
-  const d = Math.floor(diff / (24 * 3600 * 1000));
-  const h = Math.floor((diff % (24 * 3600 * 1000)) / (3600 * 1000));
-  const m = Math.floor((diff % (3600 * 1000)) / (60 * 1000));
-  
-  const parts = [];
-  if (d > 0) {
-    parts.push(`${d} ${d === 1 ? 'Day' : 'Days'}`);
-  }
-  if (h > 0) {
-    parts.push(`${h} ${h === 1 ? 'Hour' : 'Hours'}`);
-  }
-  if (m > 0 || parts.length === 0) {
-    parts.push(`${m} ${m === 1 ? 'Min' : 'Mins'}`);
-  }
-  return parts.join(' ');
+function storageSet(items) {
+  return new Promise((resolve, reject) => {
+    chrome.storage.local.set(items, () => {
+      if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+      else resolve();
+    });
+  });
+}
+
+function getNotificationPermissionLevel() {
+  return new Promise((resolve) => {
+    if (!chrome.notifications?.getPermissionLevel) {
+      resolve('granted');
+      return;
+    }
+    chrome.notifications.getPermissionLevel((level) => resolve(level || 'denied'));
+  });
+}
+
+function createNotification(id, options) {
+  return new Promise((resolve) => {
+    if (!chrome.notifications?.create) {
+      resolve({ ok: false, error: 'Notifications API unavailable' });
+      return;
+    }
+    chrome.notifications.create(id, options, () => {
+      if (chrome.runtime.lastError) {
+        resolve({ ok: false, error: chrome.runtime.lastError.message });
+      } else {
+        resolve({ ok: true });
+      }
+    });
+  });
+}
+
+function clearNotification(id) {
+  return new Promise((resolve) => {
+    if (!chrome.notifications?.clear) {
+      resolve();
+      return;
+    }
+    chrome.notifications.clear(id, () => resolve());
+  });
+}
+
+function getBadgeColor(pct) {
+  if (pct < 50) return '#1D9E75'; // green
+  if (pct < 80) return '#BA7517'; // amber
+  return '#E24B4A';               // red
 }
 
 function getLimitEntries(service, payload) {
-  if (!payload) return [];
+  if (!payload || typeof payload !== 'object') return [];
   if (service === 'claude') {
     if (payload.source === 'api') {
       return [
@@ -55,14 +106,25 @@ function getLimitEntries(service, payload) {
     return [['Messages', payload.pct, null]];
   }
   if (service === 'codex') {
-    return Object.entries(payload.limits || {}).map(([key, value]) => [value.label || key, value.utilization, value.resetsAt]);
+    return Object.entries(payload.limits || {}).map(([key, value]) => [
+      value?.label || key,
+      value?.utilization,
+      value?.resetsAt,
+    ]);
   }
   if (service === 'chatgpt') {
-    return (payload.quotas || []).map(value => [value.label || 'Quota', value.utilization, value.resetsAt]);
+    return (Array.isArray(payload.quotas) ? payload.quotas : []).map((value) => [
+      value?.label || 'Quota',
+      value?.utilization,
+      value?.resetsAt,
+    ]);
   }
   if (service === 'copilot') {
     const credits = payload.aiCredits;
-    const pct = credits?.total ? Math.round((credits.used / credits.total) * 100) : payload.pct;
+    const hasCredits = credits && toFinitePct(credits.total) > 0 && toFinitePct(credits.used) != null;
+    const pct = hasCredits
+      ? Math.round((Number(credits.used) / Number(credits.total)) * 100)
+      : toFinitePct(payload.pct);
     return [['AI credits', pct, null]];
   }
   return [];
@@ -72,120 +134,257 @@ function getServicePct(service, payload, badgeMetric = 'highest') {
   const entries = getLimitEntries(service, payload);
   if (badgeMetric === 'session' || badgeMetric === 'weekly') {
     const match = entries.find(([label]) => String(label).toLowerCase().includes(badgeMetric));
-    if (match && Number.isFinite(Number(match[1]))) return Number(match[1]);
+    const matchedPct = match ? toFinitePct(match[1]) : null;
+    if (matchedPct != null) return matchedPct;
   }
   const values = entries
-    .map(([, pct]) => Number(pct))
-    .filter(Number.isFinite);
+    .map(([, pct]) => toFinitePct(pct))
+    .filter((v) => v != null);
   return values.length ? Math.max(...values) : null;
 }
 
-function updateBadge() {
-  chrome.storage.local.get(['badgeService', 'badgeMetric', 'activeService', 'showChatGPT', 'showCodex', 'showCopilot'], settings => {
-    const enabled = ['claude'];
-    if (settings.showChatGPT !== false) enabled.push('chatgpt');
-    if (settings.showCodex !== false) enabled.push('codex');
-    if (settings.showCopilot !== false) enabled.push('copilot');
+function ensureHydrated() {
+  if (hydrationPromise) return hydrationPromise;
+  hydrationPromise = storageQueue(async () => {
+    const data = await storageGet(['usageByService', 'usage', 'copilotUsage', 'schemaVersion']);
+    const stored = data.usageByService && typeof data.usageByService === 'object' ? data.usageByService : {};
+    const cleanedClaude = stripDebugOrg(stored.claude || data.usage || null);
+    const cleanedCopilot = stored.copilot || data.copilotUsage || null;
 
-    const badgeMetric = settings.badgeMetric || 'highest';
-    const labels = { claude: 'Claude', chatgpt: 'ChatGPT', codex: 'Codex', copilot: 'Copilot' };
-    const candidates = enabled.map(service => ({
-      service,
-      payload: usageByService[service],
-      pct: getServicePct(service, usageByService[service], badgeMetric),
-    }));
+    usageByService = {
+      claude: cleanedClaude,
+      chatgpt: stored.chatgpt || null,
+      codex: stored.codex || null,
+      copilot: cleanedCopilot,
+    };
 
-    const tooltip = candidates.map(({ service, payload, pct }) => {
-      const firstReset = getLimitEntries(service, payload).find(([, value, reset]) => Number.isFinite(Number(value)) && reset)?.[2];
-      const resetText = formatToolbarTime(firstReset);
-      return `${labels[service]} - ${pct == null ? '—' : `${Math.round(pct)}%`}${resetText ? ` / ${resetText}` : ''}`;
-    }).join('\n');
-    chrome.action.setTitle({ title: tooltip || 'AI Usage Tracker' });
+    const patch = {};
+    const needsMigration = (data.schemaVersion || 0) < 3
+      || Boolean(stored.claude?.debug_org)
+      || Boolean(data.usage?.debug_org);
 
-    let selected;
-    const badgeMode = settings.badgeService || 'highest';
-    if (badgeMode === 'active') {
-      selected = candidates.find(item => item.service === settings.activeService);
-    } else if (badgeMode !== 'highest') {
-      selected = candidates.find(item => item.service === badgeMode);
+    if (needsMigration) {
+      patch.usageByService = usageByService;
+      patch.schemaVersion = 3;
+      if (cleanedClaude) patch.usage = cleanedClaude;
+      if (cleanedCopilot) patch.copilotUsage = cleanedCopilot;
+      await storageSet(patch);
     }
-    if (!selected || selected.pct == null) {
-      selected = candidates.filter(item => item.pct != null).sort((a, b) => b.pct - a.pct)[0];
-    }
-
-    if (!selected || selected.pct == null) {
-      chrome.action.setBadgeText({ text: '' });
-      return;
-    }
-    const pct = Math.max(0, Math.min(100, Math.round(selected.pct)));
-    chrome.action.setBadgeText({ text: `${pct}%` });
-    chrome.action.setBadgeBackgroundColor({ color: getBadgeColor(pct) });
-    if (typeof chrome.action.setBadgeTextColor === 'function') chrome.action.setBadgeTextColor({ color: '#ffffff' });
   });
+  return hydrationPromise;
 }
 
-function parseMinutesOfDay(hhmm, fallback) {
-  if (typeof hhmm !== 'string' || !/^\d{2}:\d{2}$/.test(hhmm)) return fallback;
-  const [h, m] = hhmm.split(':').map(Number);
-  if (h < 0 || h > 23 || m < 0 || m > 59) return fallback;
-  return h * 60 + m;
+async function updateBadge() {
+  await ensureHydrated();
+  const settings = await storageGet([
+    'badgeService', 'badgeMetric', 'activeService', 'showChatGPT', 'showCodex', 'showCopilot',
+  ]);
+  const enabled = ['claude'];
+  if (settings.showChatGPT !== false) enabled.push('chatgpt');
+  if (settings.showCodex !== false) enabled.push('codex');
+  if (settings.showCopilot !== false) enabled.push('copilot');
+
+  const badgeMetric = settings.badgeMetric || 'highest';
+  const candidates = enabled.map((service) => ({
+    service,
+    payload: usageByService[service],
+    pct: getServicePct(service, usageByService[service], badgeMetric),
+  }));
+
+  const tooltip = candidates.map(({ service, payload, pct }) => {
+    const firstReset = getLimitEntries(service, payload).find(
+      ([, value, reset]) => toFinitePct(value) != null && reset
+    )?.[2];
+    const resetText = formatToolbarTime(firstReset);
+    return `${SERVICE_LABELS[service]} - ${pct == null ? '—' : `${Math.round(pct)}%`}${resetText ? ` / ${resetText}` : ''}`;
+  }).join('\n');
+  chrome.action.setTitle({ title: tooltip || 'AI Usage Tracker' });
+
+  let selected;
+  const badgeMode = settings.badgeService || 'highest';
+  if (badgeMode === 'active') {
+    selected = candidates.find((item) => item.service === settings.activeService);
+  } else if (badgeMode !== 'highest') {
+    selected = candidates.find((item) => item.service === badgeMode);
+  }
+  if (!selected || selected.pct == null) {
+    selected = candidates.filter((item) => item.pct != null).sort((a, b) => b.pct - a.pct)[0];
+  }
+
+  if (!selected || selected.pct == null) {
+    chrome.action.setBadgeText({ text: '' });
+    return;
+  }
+  const pct = Math.max(0, Math.min(100, Math.round(selected.pct)));
+  chrome.action.setBadgeText({ text: `${pct}%` });
+  chrome.action.setBadgeBackgroundColor({ color: getBadgeColor(pct) });
+  if (typeof chrome.action.setBadgeTextColor === 'function') {
+    chrome.action.setBadgeTextColor({ color: '#ffffff' });
+  }
 }
 
-function isWithinQuietHours(startStr, endStr, now = new Date()) {
-  const start = parseMinutesOfDay(startStr, 22 * 60);
-  const end = parseMinutesOfDay(endStr, 8 * 60);
-  if (start === end) return false;
-  const cur = now.getHours() * 60 + now.getMinutes();
-  return start < end ? (cur >= start && cur < end) : (cur >= start || cur < end);
-}
-
-function maybeNotify(service, payload) {
+async function maybeNotifyLocked(service, payload) {
   const entries = getLimitEntries(service, payload);
   if (!entries.length) return;
-  chrome.storage.local.get(
-    ['notificationState', 'notify50', 'notify80', 'notify100', 'notifyReset', 'quietHoursEnabled', 'quietHoursStart', 'quietHoursEnd'],
-    data => {
-      const state = data.notificationState || {};
-      state[service] ||= {};
-      const labels = { claude: 'Claude', chatgpt: 'ChatGPT', codex: 'Codex', copilot: 'Copilot' };
-      const enabled = { 50: data.notify50 !== false, 80: data.notify80 !== false, 100: data.notify100 !== false };
-      const muted = data.quietHoursEnabled === true && isWithinQuietHours(data.quietHoursStart, data.quietHoursEnd);
 
-      for (const [label, rawPct, resetsAt] of entries) {
-        const pct = Math.round(Number(rawPct));
-        if (!Number.isFinite(pct)) continue;
-        const key = String(label).toLowerCase().replace(/[^a-z0-9]+/g, '-');
-        state[service][key] ||= { p50: false, p80: false, p100: false, lastPct: pct };
-        const limitState = state[service][key];
-        const prevPct = Number.isFinite(limitState.lastPct) ? limitState.lastPct : pct;
-        if (!muted && data.notifyReset === true && prevPct >= 20 && pct <= 5) {
-          chrome.notifications.create(`${service}-${key}-reset-${Date.now()}`, {
-            type: 'basic', iconUrl: 'icons/icon48.png',
-            title: `${labels[service]} ${label} reset`,
-            message: `${label} usage reset from ${prevPct}% to ${pct}%.`,
+  const data = await storageGet([
+    'notificationState', 'notify50', 'notify80', 'notify100', 'notifyReset',
+    'quietHoursEnabled', 'quietHoursStart', 'quietHoursEnd', 'customThresholds',
+  ]);
+  const state = data.notificationState && typeof data.notificationState === 'object'
+    ? data.notificationState
+    : {};
+  state[service] ||= {};
+
+  const enabledDefaults = {
+    50: data.notify50 !== false,
+    80: data.notify80 !== false,
+    100: data.notify100 !== false,
+  };
+  const thresholds = getThresholdsForService(service, data);
+  const muted = data.quietHoursEnabled === true && isWithinQuietHours(data.quietHoursStart, data.quietHoursEnd);
+
+  let changed = false;
+  for (const [label, rawPct, resetsAt] of entries) {
+    const pct = clampPct(rawPct);
+    if (pct == null) continue;
+    const key = String(label).toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const existing = state[service][key];
+
+    if (!existing) {
+      // Seed initial state silently so first install at >=80% never bursts notifications
+      const seeded = { lastPct: pct };
+      for (const threshold of thresholds) {
+        seeded[`p${threshold}`] = pct >= threshold;
+      }
+      state[service][key] = seeded;
+      changed = true;
+      continue;
+    }
+
+    const prevPct = toFinitePct(existing.lastPct) ?? pct;
+    if (!muted && data.notifyReset === true && prevPct >= 20 && pct <= 5) {
+      await createNotification(`${service}-${key}-reset-${Date.now()}`, {
+        type: 'basic',
+        iconUrl: 'icons/icon48.png',
+        title: `${SERVICE_LABELS[service]} ${label} reset`,
+        message: `${label} usage reset from ${prevPct}% to ${pct}%.`,
+      });
+    }
+    if (existing.lastPct !== pct) {
+      existing.lastPct = pct;
+      changed = true;
+    }
+
+    for (const threshold of thresholds) {
+      const flag = `p${threshold}`;
+      const isEnabled = Object.prototype.hasOwnProperty.call(enabledDefaults, threshold)
+        ? enabledDefaults[threshold]
+        : true;
+      if (pct >= threshold && !existing[flag]) {
+        if (!muted && isEnabled) {
+          const resetText = formatToolbarTime(resetsAt);
+          const notifId = `${service}-${key}-${threshold}`;
+          await clearNotification(notifId);
+          await createNotification(`${notifId}-${Date.now()}`, {
+            type: 'basic',
+            iconUrl: 'icons/icon48.png',
+            title: `${SERVICE_LABELS[service]} ${label}: ${threshold}% crossed`,
+            message: `${label} usage is at ${pct}%.${resetText ? ` Resets in ${resetText}.` : ''}`,
           });
         }
-        limitState.lastPct = pct;
-        for (const threshold of [50, 80, 100]) {
-          const flag = `p${threshold}`;
-          if (pct >= threshold && !limitState[flag]) {
-            if (!muted && enabled[threshold]) {
-              const resetText = formatToolbarTime(resetsAt);
-              chrome.notifications.create(`${service}-${key}-${threshold}`, {
-                type: 'basic', iconUrl: 'icons/icon48.png',
-                title: `${labels[service]} ${label}: ${threshold}% crossed`,
-                message: `${label} usage is at ${pct}%.${resetText ? ` Resets in ${resetText}.` : ''}`,
-              });
-            }
-            limitState[flag] = true;
-          } else if (pct < threshold) {
-            limitState[flag] = false;
-          }
-        }
+        existing[flag] = true;
+        changed = true;
+      } else if (pct < threshold && existing[flag]) {
+        existing[flag] = false;
+        changed = true;
       }
-      chrome.storage.local.set({ notificationState: state });
     }
-  );
+  }
+
+  if (changed) {
+    await storageSet({ notificationState: state });
+  }
+}
+
+async function maybeNotifyBudgetLocked() {
+  const settings = await storageGet([
+    'budgetAlertsEnabled', 'monthlyBudgetUsd', 'customPlanCosts',
+    'showChatGPT', 'showCodex', 'showCopilot',
+    'quietHoursEnabled', 'quietHoursStart', 'quietHoursEnd',
+    'budgetAlertState',
+  ]);
+  if (!settings.budgetAlertsEnabled) return;
+  const budget = toFinitePct(settings.monthlyBudgetUsd);
+  if (budget == null || budget <= 0) return;
+
+  const muted = settings.quietHoursEnabled === true
+    && isWithinQuietHours(settings.quietHoursStart, settings.quietHoursEnd);
+  const spend = estimateMonthlySpend(usageByService, settings);
+  const monthKey = new Date().toISOString().slice(0, 7);
+  const alertState = settings.budgetAlertState || {};
+
+  if (spend.total >= budget && alertState.monthKey !== monthKey) {
+    if (!muted) {
+      await createNotification(`budget-alert-${monthKey}-${Date.now()}`, {
+        type: 'basic',
+        iconUrl: 'icons/icon48.png',
+        title: 'AI Usage Tracker — Monthly Budget Reached',
+        message: `Estimated monthly AI spend ($${spend.total.toFixed(2)}) reached your $${budget.toFixed(2)} budget.`,
+      });
+    }
+    await storageSet({ budgetAlertState: { monthKey, lastTotal: spend.total } });
+  }
+}
+
+async function recordUsageHistoryLocked(service, payload) {
+  const sessionPct = getServicePct(service, payload, 'session');
+  const highestPct = getServicePct(service, payload, 'highest');
+  const pct = clampPct(sessionPct ?? highestPct);
+  if (pct == null) return;
+
+  const data = await storageGet(['usageHistory', 'historyRetentionDays']);
+  const history = data.usageHistory && typeof data.usageHistory === 'object' ? data.usageHistory : {};
+  const list = Array.isArray(history[service]) ? history[service] : [];
+  const now = Date.now();
+  if (!shouldAppendHistoryPoint(list, pct, now)) return;
+
+  const retentionDays = data.historyRetentionDays || DEFAULT_RETENTION_DAYS;
+  const nextList = pruneAndDownsampleHistory([...list, { ts: now, pct }], retentionDays, now);
+  history[service] = nextList;
+  await storageSet({ usageHistory: history });
+}
+
+function handleServiceUsageUpdate(service, payload) {
+  if (!SERVICE_IDS.includes(service) || !isValidUsagePayload(service, payload)) {
+    return Promise.resolve();
+  }
+  const cleanPayload = stripDebugOrg(payload);
+  return storageQueue(async () => {
+    await ensureHydratedLocked();
+    usageByService = {
+      ...usageByService,
+      [service]: cleanPayload,
+    };
+    const update = { usageByService };
+    if (service === 'claude') update.usage = cleanPayload;
+    if (service === 'copilot') update.copilotUsage = cleanPayload;
+    await storageSet(update);
+    await recordUsageHistoryLocked(service, cleanPayload);
+    await maybeNotifyLocked(service, cleanPayload);
+    await maybeNotifyBudgetLocked();
+  }).then(() => updateBadge());
+}
+
+async function ensureHydratedLocked() {
+  const data = await storageGet(['usageByService', 'usage', 'copilotUsage', 'schemaVersion']);
+  const stored = data.usageByService && typeof data.usageByService === 'object' ? data.usageByService : {};
+  usageByService = {
+    claude: stripDebugOrg(usageByService.claude || stored.claude || data.usage || null),
+    chatgpt: usageByService.chatgpt || stored.chatgpt || null,
+    codex: usageByService.codex || stored.codex || null,
+    copilot: usageByService.copilot || stored.copilot || data.copilotUsage || null,
+  };
 }
 
 function applyRefreshAlarm(minutes) {
@@ -194,123 +393,64 @@ function applyRefreshAlarm(minutes) {
   });
 }
 
-function ensureRefreshAlarm() {
+async function ensureRefreshAlarm() {
   if (!ENABLE_AUTO_FETCH) return;
-  chrome.storage.local.get(['refreshInterval'], ({ refreshInterval }) => {
-    const minutes = refreshInterval || DEFAULT_REFRESH_MINUTES;
-    chrome.alarms.get('refresh', (alarm) => {
-      if (!alarm || alarm.periodInMinutes !== minutes) {
-        applyRefreshAlarm(minutes);
-      }
-    });
+  const { refreshInterval } = await storageGet(['refreshInterval']);
+  const minutes = refreshInterval || DEFAULT_REFRESH_MINUTES;
+  chrome.alarms.get('refresh', (alarm) => {
+    if (!alarm || alarm.periodInMinutes !== minutes) {
+      applyRefreshAlarm(minutes);
+    }
   });
-}
-
-function formatResetText(resetsAt) {
-  if (!resetsAt) return null;
-  const rawDiff = new Date(resetsAt).getTime() - Date.now();
-  if (rawDiff <= 0) return '0m';
-  
-  // Round to nearest minute to prevent off-by-one errors from millisecond diffs
-  const diff = Math.round(rawDiff / 60000) * 60000;
-  if (diff <= 0) return '0m';
-  
-  const d = Math.floor(diff / (24 * 3600 * 1000));
-  const h = Math.floor((diff % (24 * 3600 * 1000)) / (3600 * 1000));
-  const m = Math.floor((diff % (3600 * 1000)) / (60 * 1000));
-  
-  const parts = [];
-  if (d > 0) parts.push(`${d}d`);
-  if (h > 0) parts.push(`${h}h`);
-  if (m > 0 || parts.length === 0) parts.push(`${m}m`);
-  return parts.join(' ');
 }
 
 async function fetchClaudeUsage() {
   try {
-    const orgsResponse = await fetch('https://claude.ai/api/organizations');
+    const orgsResponse = await fetch('https://claude.ai/api/organizations', {
+      credentials: 'include',
+    });
     if (!orgsResponse.ok) return null;
     const orgs = await orgsResponse.json();
-    if (!orgs || orgs.length === 0) return null;
+    const { claudePreferredOrgId } = await storageGet(['claudePreferredOrgId']);
+    const selected = selectClaudeOrgAndPlan(orgs, claudePreferredOrgId || null);
+    if (!selected) return null;
 
-    // Loop through all organizations to find the highest subscription plan tier
-    let planType = 'Free';
-    let chosenSub = {};
-    let chosenOrg = orgs[0];
+    const { orgId, orgName, plan, allOrgs } = selected;
+    await storageSet({ claudeOrgs: allOrgs });
 
-    for (const o of orgs) {
-      const oSub = o.active_billing_subscription || o.subscription || {};
-      const oCapabilities = o.capabilities || [];
-      const oTier = (oSub.tier || o.pricing_tier || o.tier || '').toLowerCase();
-
-      let currentType = 'Free';
-      if (oTier.includes('enterprise') || oCapabilities.some(c => c.toLowerCase().includes('enterprise'))) {
-        currentType = 'Enterprise';
-      } else if (oTier.includes('team') || oCapabilities.some(c => c.toLowerCase().includes('team'))) {
-        currentType = 'Team';
-      } else if (oTier.includes('pro') || oCapabilities.some(c => c.toLowerCase().includes('pro'))) {
-        currentType = 'Pro';
-      } else if (oTier) {
-        currentType = oTier.charAt(0).toUpperCase() + oTier.slice(1);
-      }
-
-      // Elevate planType if a higher one is found
-      if (currentType === 'Enterprise') {
-        planType = 'Enterprise';
-        chosenSub = oSub;
-        chosenOrg = o;
-      } else if (currentType === 'Team' && planType !== 'Enterprise') {
-        planType = 'Team';
-        chosenSub = oSub;
-        chosenOrg = o;
-      } else if (currentType === 'Pro' && planType !== 'Enterprise' && planType !== 'Team') {
-        planType = 'Pro';
-        chosenSub = oSub;
-        chosenOrg = o;
-      } else if (planType === 'Free' && currentType !== 'Free') {
-        planType = currentType;
-        chosenSub = oSub;
-        chosenOrg = o;
-      }
-    }
-
-    const orgId = chosenOrg.uuid;
-    const orgName = chosenOrg.name || 'Claude Limits';
-
-    const plan = {
-      type: planType,
-      startDate: chosenSub.current_period_start || chosenSub.start_date || null,
-      endDate: chosenSub.current_period_end || chosenSub.end_date || null,
-      provider: chosenSub.provider || chosenSub.payment_processor || null
-    };
-
-    const usageResponse = await fetch(`https://claude.ai/api/organizations/${orgId}/usage`);
+    const usageResponse = await fetch(
+      `https://claude.ai/api/organizations/${encodeURIComponent(orgId)}/usage`,
+      { credentials: 'include' }
+    );
     if (!usageResponse.ok) return null;
     const usageData = await usageResponse.json();
+    if (!usageData || typeof usageData !== 'object') return null;
 
-    const maxPct = Math.round(Math.max(
-      usageData.five_hour?.utilization || 0,
-      usageData.seven_day?.utilization || 0,
-      usageData.seven_day_sonnet?.utilization || 0,
-      usageData.seven_day_opus?.utilization || 0
-    ));
+    const metrics = [
+      toFinitePct(usageData.five_hour?.utilization),
+      toFinitePct(usageData.seven_day?.utilization),
+      toFinitePct(usageData.seven_day_sonnet?.utilization),
+      toFinitePct(usageData.seven_day_opus?.utilization),
+    ].filter((v) => v != null);
+
+    const maxPct = metrics.length ? Math.max(...metrics.map((v) => Math.round(v))) : null;
+    const weeklyPct = toFinitePct(usageData.seven_day?.utilization);
 
     return {
       source: 'api',
       orgName,
       orgId,
-      five_hour: usageData.five_hour,
-      seven_day: usageData.seven_day,
-      seven_day_sonnet: usageData.seven_day_sonnet,
-      seven_day_opus: usageData.seven_day_opus,
-      extra_usage: usageData.extra_usage,
+      five_hour: usageData.five_hour || null,
+      seven_day: usageData.seven_day || null,
+      seven_day_sonnet: usageData.seven_day_sonnet || null,
+      seven_day_opus: usageData.seven_day_opus || null,
+      extra_usage: usageData.extra_usage || null,
       pct: maxPct,
-      used: Math.round(usageData.seven_day?.utilization || 0),
+      used: weeklyPct != null ? Math.round(weeklyPct) : null,
       total: 100,
       resetText: formatResetText(usageData.seven_day?.resets_at),
       ts: Date.now(),
       plan,
-      debug_org: chosenOrg
     };
   } catch (err) {
     console.debug('[AI Usage Tracker] Background Claude API fetch failed:', err);
@@ -318,37 +458,137 @@ async function fetchClaudeUsage() {
   }
 }
 
-const MAX_HISTORY_POINTS = 36;
+function normalizeOpenAIWindow(windowData, fallbackLabel) {
+  if (!windowData || typeof windowData !== 'object') return null;
+  const rawPct = windowData.used_percent ?? windowData.utilization ?? windowData.percentage;
+  const utilization = clampPct(rawPct);
+  if (utilization == null) return null;
 
-function recordUsageHistory(service, payload) {
-  const sessionPct = getServicePct(service, payload, 'session');
-  const highestPct = getServicePct(service, payload, 'highest');
-  const pct = sessionPct ?? highestPct;
-  if (!Number.isFinite(pct)) return;
-  chrome.storage.local.get(['usageHistory'], ({ usageHistory }) => {
-    const history = usageHistory || {};
-    const list = Array.isArray(history[service]) ? history[service] : [];
-    list.push({ ts: Date.now(), pct: Math.round(pct) });
-    history[service] = list.slice(-MAX_HISTORY_POINTS);
-    chrome.storage.local.set({ usageHistory: history });
-  });
+  let resetsAt = null;
+  const rawReset = windowData.reset_at ?? windowData.resets_at;
+  if (rawReset != null) {
+    if (typeof rawReset === 'number') {
+      const millis = rawReset < 10_000_000_000 ? rawReset * 1000 : rawReset;
+      const d = new Date(millis);
+      if (!Number.isNaN(d.getTime())) resetsAt = d.toISOString();
+    } else {
+      const d = new Date(rawReset);
+      if (!Number.isNaN(d.getTime())) resetsAt = d.toISOString();
+    }
+  } else if (toFinitePct(windowData.reset_after_seconds) != null) {
+    resetsAt = new Date(Date.now() + Number(windowData.reset_after_seconds) * 1000).toISOString();
+  }
+
+  return {
+    label: windowData.label || fallbackLabel,
+    utilization,
+    resetsAt,
+  };
 }
 
-function handleServiceUsageUpdate(service, payload) {
-  if (!Object.prototype.hasOwnProperty.call(usageByService, service) || !payload) return;
-  usageByService[service] = payload;
-  const legacy = {};
-  if (service === 'claude') legacy.usage = payload;
-  if (service === 'copilot') legacy.copilotUsage = payload;
-  chrome.storage.local.set({ usageByService, ...legacy });
-  recordUsageHistory(service, payload);
-  updateBadge();
-  maybeNotify(service, payload);
+function readOpenAIPlanType(session, usageData) {
+  const raw = usageData?.plan_type
+    || usageData?.plan
+    || session?.account?.plan_type
+    || session?.user?.plan_type
+    || session?.user?.plan
+    || 'Unknown';
+  const text = String(raw).replace(/[_-]+/g, ' ').trim();
+  return text ? text.replace(/\b\w/g, (char) => char.toUpperCase()) : 'Unknown';
+}
+
+function readOpenAIWorkspace(session) {
+  return session?.account?.name
+    || session?.user?.workspace_name
+    || session?.user?.name
+    || null;
+}
+
+async function fetchOpenAIBackground() {
+  try {
+    const sessionResp = await fetch('https://chatgpt.com/api/auth/session', { credentials: 'include' });
+    if (sessionResp.status === 401 || sessionResp.status === 403) {
+      return { loginRequired: true, chatgpt: null, codex: null };
+    }
+    if (!sessionResp.ok) {
+      return { transientError: true, status: sessionResp.status };
+    }
+    const contentType = sessionResp.headers.get('content-type') || '';
+    if (!contentType.includes('json')) {
+      return { transientError: true };
+    }
+    const session = await sessionResp.json();
+    if (!session?.user && !session?.accessToken) {
+      return { loginRequired: true, chatgpt: null, codex: null };
+    }
+
+    const headers = session.accessToken ? { Authorization: `Bearer ${session.accessToken}` } : {};
+    const accountId = session?.account?.id || session?.user?.account_id;
+    if (accountId) headers['chatgpt-account-id'] = accountId;
+
+    const usageResp = await fetch('https://chatgpt.com/backend-api/wham/usage', {
+      credentials: 'include',
+      headers,
+    });
+    let codexPayload = null;
+    if (usageResp.ok) {
+      const usageData = await usageResp.json();
+      const rateLimit = usageData?.rate_limit || usageData?.rate_limits || usageData?.limits || {};
+      const sessionWindow = normalizeOpenAIWindow(
+        rateLimit.primary_window || rateLimit.five_hour || usageData?.five_hour,
+        'Session'
+      );
+      const weeklyWindow = normalizeOpenAIWindow(
+        rateLimit.secondary_window || rateLimit.seven_day || usageData?.seven_day,
+        'Weekly'
+      );
+      const limits = {};
+      if (sessionWindow) limits.session = sessionWindow;
+      if (weeklyWindow) limits.weekly = weeklyWindow;
+      const values = Object.values(limits).map((l) => l.utilization);
+      const rawCredits = usageData?.credits || usageData?.credit_balance;
+      let credits = null;
+      if (rawCredits && typeof rawCredits === 'object') {
+        const balance = toFinitePct(rawCredits.balance ?? rawCredits.remaining ?? rawCredits.amount);
+        const used = toFinitePct(rawCredits.used ?? rawCredits.used_credits);
+        const hasCredits = rawCredits.has_credits ?? rawCredits.enabled ?? balance != null;
+        if (hasCredits || rawCredits.unlimited === true || balance != null || used != null) {
+          credits = {
+            hasCredits: Boolean(hasCredits),
+            unlimited: rawCredits.unlimited === true,
+            balance,
+            used,
+          };
+        }
+      }
+      codexPayload = {
+        source: 'openai-usage-api',
+        plan: { type: readOpenAIPlanType(session, usageData), workspace: readOpenAIWorkspace(session) },
+        limits,
+        credits,
+        pct: values.length ? Math.max(...values) : null,
+        ts: Date.now(),
+      };
+    }
+
+    const chatgptPlanPayload = {
+      source: 'chatgpt-session',
+      plan: { type: readOpenAIPlanType(session, null), workspace: readOpenAIWorkspace(session) },
+      quotas: Array.isArray(usageByService.chatgpt?.quotas) ? usageByService.chatgpt.quotas : [],
+      pct: toFinitePct(usageByService.chatgpt?.pct),
+      ts: Date.now(),
+    };
+
+    return { loginRequired: false, chatgpt: chatgptPlanPayload, codex: codexPayload };
+  } catch (err) {
+    console.debug('[AI Usage Tracker] Background OpenAI fetch failed:', err);
+    return { transientError: true, error: String(err) };
+  }
 }
 
 async function sendRefreshToTab(url, message) {
   const tabs = await chrome.tabs.query({ url });
-  const target = tabs.find(tab => tab.active) || tabs.find(tab => !tab.discarded) || tabs[0];
+  const target = tabs.find((tab) => tab.active) || tabs.find((tab) => !tab.discarded) || tabs[0];
   if (!target?.id) return { success: false, error: 'PAGE_REQUIRED' };
   try {
     return await chrome.tabs.sendMessage(target.id, message);
@@ -358,12 +598,29 @@ async function sendRefreshToTab(url, message) {
 }
 
 async function refreshService(service) {
+  await ensureHydrated();
   if (service === 'claude') {
     const payload = await fetchClaudeUsage();
-    if (payload) handleServiceUsageUpdate('claude', payload);
+    if (payload) await handleServiceUsageUpdate('claude', payload);
     return { success: Boolean(payload), payload };
   }
   if (service === 'chatgpt' || service === 'codex') {
+    // Background-first fetch (works without an open chatgpt.com tab)
+    const bg = await fetchOpenAIBackground();
+    if (bg.loginRequired) {
+      const state = { source: 'chatgpt-session', error: 'LOGIN_REQUIRED', ts: Date.now() };
+      await handleServiceUsageUpdate('chatgpt', state);
+      await handleServiceUsageUpdate('codex', state);
+      return { success: false, error: 'LOGIN_REQUIRED' };
+    }
+    if (!bg.transientError) {
+      if (bg.codex) await handleServiceUsageUpdate('codex', bg.codex);
+      if (bg.chatgpt) await handleServiceUsageUpdate('chatgpt', bg.chatgpt);
+      // Also request DOM quota refresh if a tab is open
+      sendRefreshToTab('https://chatgpt.com/*', { type: 'REQUEST_OPENAI_REFRESH', force: true }).catch(() => {});
+      return { success: Boolean(service === 'codex' ? bg.codex : bg.chatgpt), payload: bg[service] };
+    }
+    // Fallback to open tab if background hit a transient error
     return sendRefreshToTab('https://chatgpt.com/*', { type: 'REQUEST_OPENAI_REFRESH', force: true });
   }
   if (service === 'copilot') {
@@ -373,83 +630,122 @@ async function refreshService(service) {
 }
 
 async function refreshEnabledServices() {
-  const settings = await chrome.storage.local.get(['showChatGPT', 'showCodex', 'showCopilot']);
+  const settings = await storageGet(['showChatGPT', 'showCodex', 'showCopilot']);
   const services = ['claude'];
   if (settings.showChatGPT !== false || settings.showCodex !== false) services.push('chatgpt');
   if (settings.showCopilot !== false) services.push('copilot');
   await Promise.allSettled(services.map(refreshService));
 }
 
+async function syncSettingsIfEnabled(changes) {
+  if (!chrome.storage?.sync) return;
+  const { storageSyncEnabled } = await storageGet(['storageSyncEnabled']);
+  if (!storageSyncEnabled) return;
+  const toSync = {};
+  for (const key of SETTINGS_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(changes, key)) {
+      toSync[key] = changes[key].newValue;
+    }
+  }
+  if (Object.keys(toSync).length > 0) {
+    chrome.storage.sync.set({ aiUsageSettings: toSync }, () => {});
+  }
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg.type === 'USAGE_UPDATE') handleServiceUsageUpdate('claude', msg.payload);
-  if (msg.type === 'COPILOT_USAGE_UPDATE') handleServiceUsageUpdate('copilot', msg.payload);
-  if (msg.type === 'SERVICE_USAGE_UPDATE') handleServiceUsageUpdate(msg.service, msg.payload);
+  if (!msg || typeof msg !== 'object') return undefined;
+  const extensionId = chrome.runtime.id;
+  const extensionOrigin = chrome.runtime.getURL('');
+
+  if (sender?.id !== extensionId) return undefined;
+
+  if (msg.type === 'USAGE_UPDATE') {
+    if (!isAllowedMessageSender(sender, extensionId, extensionOrigin, 'claude')) return undefined;
+    handleServiceUsageUpdate('claude', msg.payload).catch(() => {});
+    return false;
+  }
+  if (msg.type === 'COPILOT_USAGE_UPDATE') {
+    if (!isAllowedMessageSender(sender, extensionId, extensionOrigin, 'copilot')) return undefined;
+    handleServiceUsageUpdate('copilot', msg.payload).catch(() => {});
+    return false;
+  }
+  if (msg.type === 'SERVICE_USAGE_UPDATE') {
+    if (!isAllowedMessageSender(sender, extensionId, extensionOrigin, msg.service)) return undefined;
+    handleServiceUsageUpdate(msg.service, msg.payload).catch(() => {});
+    return false;
+  }
+
+  // Privileged actions restricted strictly to extension pages (popup / options)
+  if (!isAllowedMessageSender(sender, extensionId, extensionOrigin, null)) return undefined;
+
   if (msg.type === 'TRIGGER_REFRESH') {
-    refreshService('claude').then(sendResponse).catch(error => sendResponse({ success: false, error: String(error) }));
+    refreshService('claude')
+      .then(sendResponse)
+      .catch((error) => sendResponse({ success: false, error: String(error) }));
     return true;
   }
   if (msg.type === 'TRIGGER_SERVICE_REFRESH') {
-    refreshService(msg.service).then(sendResponse).catch(error => sendResponse({ success: false, error: String(error) }));
+    refreshService(msg.service)
+      .then(sendResponse)
+      .catch((error) => sendResponse({ success: false, error: String(error) }));
     return true;
   }
-  if (msg.type === 'TEST_NOTIFICATION') {
-    chrome.notifications.create(`ai-usage-tracker-test-${Date.now()}`, {
-      type: 'basic',
-      iconUrl: 'icons/icon48.png',
-      title: 'AI Usage Tracker — Test Notification',
-      message: 'Quota alerts are working and ready.',
-    });
-    sendResponse({ ok: true });
+  if (msg.type === 'GET_PROVIDER_REGISTRY') {
+    sendResponse({ adapters: globalThis.AIUsageProviders?.PROVIDER_ADAPTERS || [] });
     return false;
+  }
+  if (msg.type === 'TEST_NOTIFICATION') {
+    (async () => {
+      const level = await getNotificationPermissionLevel();
+      if (level !== 'granted') {
+        sendResponse({ ok: false, error: 'Notifications permission denied in browser settings.' });
+        return;
+      }
+      const res = await createNotification(`ai-usage-tracker-test-${Date.now()}`, {
+        type: 'basic',
+        iconUrl: 'icons/icon48.png',
+        title: 'AI Usage Tracker — Test Notification',
+        message: 'Quota alerts are working and ready.',
+      });
+      sendResponse(res);
+    })().catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
   }
   return undefined;
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === 'refresh') {
-    if (ENABLE_AUTO_FETCH) refreshEnabledServices().catch(() => {});
+  if (alarm.name === 'refresh' && ENABLE_AUTO_FETCH) {
+    refreshEnabledServices().catch(() => {});
   }
 });
 
-chrome.tabs.onActivated.addListener(() => {
-  updateBadge();
-});
-
-chrome.tabs.onUpdated.addListener((_, info) => {
-  if (info.status === 'complete') updateBadge();
-});
-
-function restoreFromStorage() {
-  chrome.storage.local.get(['usageByService', 'usage', 'copilotUsage'], data => {
-    usageByService = {
-      ...usageByService,
-      ...(data.usageByService || {}),
-      claude: data.usageByService?.claude || data.usage || null,
-      copilot: data.usageByService?.copilot || data.copilotUsage || null,
-    };
-    chrome.storage.local.set({ usageByService, schemaVersion: 2 });
-    updateBadge();
-  });
-}
-
 chrome.runtime.onInstalled.addListener(() => {
-  if (ENABLE_AUTO_FETCH) ensureRefreshAlarm();
-  restoreFromStorage();
+  if (ENABLE_AUTO_FETCH) ensureRefreshAlarm().catch(() => {});
+  ensureHydrated().then(() => updateBadge()).catch(() => {});
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  if (ENABLE_AUTO_FETCH) ensureRefreshAlarm();
-  restoreFromStorage();
+  if (ENABLE_AUTO_FETCH) ensureRefreshAlarm().catch(() => {});
+  ensureHydrated().then(() => updateBadge()).catch(() => {});
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
-  if (changes.refreshInterval) {
-    if (ENABLE_AUTO_FETCH) {
-      applyRefreshAlarm(changes.refreshInterval.newValue || DEFAULT_REFRESH_MINUTES);
-    }
+  if (changes.refreshInterval && ENABLE_AUTO_FETCH) {
+    applyRefreshAlarm(changes.refreshInterval.newValue || DEFAULT_REFRESH_MINUTES);
   }
-  if (changes.badgeService || changes.badgeMetric || changes.activeService || changes.showChatGPT || changes.showCodex || changes.showCopilot) updateBadge();
+  if (
+    changes.badgeService
+    || changes.badgeMetric
+    || changes.activeService
+    || changes.showChatGPT
+    || changes.showCodex
+    || changes.showCopilot
+  ) {
+    updateBadge().catch(() => {});
+  }
+  syncSettingsIfEnabled(changes).catch(() => {});
 });
 
-restoreFromStorage();
+ensureHydrated().then(() => updateBadge()).catch(() => {});

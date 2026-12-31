@@ -1,81 +1,95 @@
 # AI Usage Tracker
 
-A Chrome extension that tracks your Claude, ChatGPT, Codex, and GitHub Copilot usage limits — always visible from the toolbar.
+A zero-dependency Chrome MV3 extension that tracks your **Claude**, **ChatGPT**, **Codex**, and **GitHub Copilot** usage limits, monthly spend estimates, and reset times locally — with no external backend or telemetry.
 
 ## Features
 
-- **Claude** — session limits, weekly limits, plan type, reset times, extra charges, org name
+- **Claude** — session & weekly limits, Sonnet/Opus weekly utilization, plan type, reset times, extra charges, multi-org selector
 - **ChatGPT** — plan/workspace details and measurable model or tool quotas exposed by the current account UI
-- **Codex** — session and weekly limits, reset times, plan/workspace details, and available credits
-- **GitHub Copilot** — AI credits, billing spend, seats, plan type, cycle dates
-- **Badge** — shows the highest enabled usage, active service, or a selected service
-- **Notifications** — per-service alerts at 50%, 80%, and 100% for measurable quotas
-- **Auto-refresh** — polls enabled services in the background every 5–30 minutes (configurable)
-- **Dark / Light theme** — toggle in the popup
-- **All data stays local** — nothing sent to any server; stored in `chrome.storage.local`
+- **Codex** — background-first session and weekly limits, reset times, plan/workspace details, and available credits
+- **GitHub Copilot** — AI credits, seats, billing spend, plan type, and cycle dates scraped from `/settings/billing*` and `/settings/copilot*`
+- **Toolbar Badge** — shows highest enabled usage, active tab, or a pinned service with configurable metric (`highest` / `session` / `weekly`)
+- **Alerts & Quiet Hours** — threshold alerts (50/80/100% or custom per-service thresholds), reset alerts, monthly budget alerts, and overnight quiet hours
+- **History & Export** — configurable 7d/30d/90d downsampled retention, sparklines across all tabs, CSV/JSON history export, and validated settings import/export
+- **Monthly Spend Estimate** — combines plan tiers (including editable overrides) with Claude extra charges and Copilot metered spend
+- **Dark / Light Theme & Accessibility** — WCAG 2.1 AA contrast, keyboard tab navigation, focus rings, ARIA progressbars/live regions, and reduced-motion support
+- **All Data Stays Local** — usage data is stored only in `chrome.storage.local` (opt-in `chrome.storage.sync` mirrors settings only)
 
 ## Supported Services
 
 | Service | Data Source |
 |---------|-------------|
-| Claude (claude.ai) | `/api/organizations` — reads plan and usage via your active session |
-| ChatGPT (chatgpt.com) | Active ChatGPT session and visible model/tool quota notices |
-| Codex (chatgpt.com) | Codex account usage surface — reads session/weekly limits and credits via your active session |
-| GitHub Copilot | `api.github.com/user/copilot` — reads plan info via your active session |
+| Claude (`claude.ai`) | `/api/organizations` & `/api/organizations/{id}/usage` via active browser session (`credentials: 'include'`) |
+| ChatGPT (`chatgpt.com`) | Background session check + visible quota banners/dialogs when a `chatgpt.com` tab is open |
+| Codex (`chatgpt.com`) | Background-first fetch from `/api/auth/session` + `/backend-api/wham/usage` |
+| GitHub Copilot (`github.com`) | Scoped DOM scraping on `/settings/billing*` and `/settings/copilot*` pages |
 
-ChatGPT does not provide one combined usage percentage across chat models and tools. The extension displays individual measurable quotas when ChatGPT exposes them and never invents a combined percentage.
+ChatGPT does not expose one combined usage percentage across chat models and tools; the extension shows individual measurable quotas when exposed and never invents a combined number.
+
+### Upcoming Provider Adapters (Scaffolded)
+
+`providers.js` includes declarative adapter metadata using `optional_host_permissions` (never requested at install time) for:
+- **Google Gemini** (`https://gemini.google.com/*`)
+- **Cursor** (`https://www.cursor.com/*`)
+- **Perplexity** (`https://www.perplexity.ai/*`)
+- **Anthropic Console (API)** & **OpenAI Platform (API)**
 
 ## Installation
 
-### From Chrome Web Store
-*(Link will be added after publication)*
-
-### Manual (Developer Mode)
 1. Clone or download this repo
 2. Open `chrome://extensions`
-3. Enable **Developer mode** (top right)
-4. Click **Load unpacked** → select this folder
+3. Enable **Developer mode**
+4. Click **Load unpacked** → select this folder (no build step required)
 
 ## Permissions
 
 | Permission | Why |
 |-----------|-----|
-| `storage` | Saves usage data, settings, and theme preference locally |
-| `alarms` | Schedules background refresh and daily reset detection |
-| `tabs` | Sends refresh messages to open ChatGPT and GitHub settings tabs |
-| `notifications` | Shows alerts when usage crosses 50%, 80%, or 100% |
-| `host_permissions: claude.ai` | Injects content script to read usage data |
-| `host_permissions: chatgpt.com` | Reads ChatGPT plan/quota notices and Codex usage through your active session |
-| `host_permissions: github.com` | Injects content script to read Copilot plan data |
+| `storage` | Saves usage data, settings, history, and theme locally |
+| `alarms` | Schedules periodic background refresh (`refresh` alarm) |
+| `notifications` | Shows quota, reset, and monthly budget alerts |
+| `host_permissions: claude.ai` | Reads Claude orgs & usage from your active session |
+| `host_permissions: chatgpt.com` | Reads ChatGPT session/quotas and Codex usage |
+| `host_permissions: github.com` | Reads Copilot usage from `/settings/billing*` and `/settings/copilot*` |
+| `optional_host_permissions` | Reserved for opt-in roadmap providers (not requested on install) |
+
+> **Least privilege:** The broad `"tabs"` permission has been removed. Refreshing open `chatgpt.com` and `github.com/settings/*` tabs works using `host_permissions` alone.
+
+## Keyboard Shortcuts
+
+- `1`–`4`: Switch between enabled service tabs
+- `ArrowLeft` / `ArrowRight` / `Home` / `End`: Navigate service tabs when focused
+- `R`: Refresh active service
+- `T`: Toggle Dark / Light theme
 
 ## Settings
 
-Open the extension options page to configure:
+Open the extension **Options** page to configure:
+- Auto-refresh interval (`5` / `10` / `15` / `20` / `25` / `30` min)
+- Toolbar badge service & metric, default Claude hero card, preferred Claude organization
+- Tab visibility (ChatGPT, Codex, Copilot)
+- Notification thresholds (`50%`, `80%`, `100%`), custom thresholds, reset alerts, quiet hours, and test notification
+- Monthly AI budget alerts & custom plan cost overrides
+- History retention (`7d` / `30d` / `90d`), CSV/JSON history export, clear history
+- Settings JSON export/import (strict schema validation) and opt-in `chrome.storage.sync` for settings
 
-- **Refresh interval** — 5 / 10 / 15 / 20 / 25 / 30 minutes
-- **Notifications** — enable/disable at 50%, 80%, 100% thresholds
-- **Show ChatGPT / Codex / Copilot** — choose which service tabs are visible
-- **Toolbar badge** — highest usage, active tab, or a fixed service
+## Development & Verification
+
+```bash
+# Syntax check all JavaScript files
+npm run check
+
+# Run unit tests (Node built-in test runner)
+npm test
+
+# Build a clean Chrome Web Store zip archive in dist/
+npm run package
+```
 
 ## Privacy
 
-No data is collected, transmitted, or shared. Usage data is read from your active browser sessions on claude.ai, chatgpt.com, and github.com and stored locally on your device only. ChatGPT session tokens are used only in memory for the account usage request and are never stored by the extension.
+No data is collected, transmitted, or shared with third parties. Usage data is read from your active browser sessions and stored locally on your device only. Session tokens are used only in memory for account usage requests and are never persisted. Raw `/api/organizations` payloads (`debug_org`) are never stored.
 
-See [CWS_SUBMISSION.md](CWS_SUBMISSION.md) for Chrome Web Store submission status.
+## License
 
-## Development
-
-```
-ai-usage-tracker/
-├── manifest.json
-├── background.js        # service worker — refresh scheduling, notifications
-├── content.js           # runs on claude.ai — scrapes usage data
-├── content_openai.js    # runs on chatgpt.com — ChatGPT and Codex usage
-├── content_github.js    # runs on github.com/settings/* — scrapes Copilot data
-├── popup.html / popup.js
-├── options.html / options.js
-├── fonts/               # self-hosted Outfit font (woff2)
-└── icons/
-```
-
-No build step required. Load unpacked directly.
+[MIT](LICENSE)
