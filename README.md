@@ -2,6 +2,15 @@
 
 A zero-dependency Chrome MV3 extension that tracks your **Claude**, **ChatGPT**, **Codex**, and **GitHub Copilot** usage limits, monthly spend estimates, and reset times locally — with no external backend or telemetry.
 
+## What You Can Do (Customer Features & Options)
+
+- **See All AI Quotas in One Popup:** Check your current session/weekly usage bars, plan tier, and exact reset countdowns for **Claude**, **ChatGPT**, **Codex**, and **GitHub Copilot** without opening multiple settings pages.
+- **Glanceable Toolbar Badge:** Pin your highest usage, active tab, or favorite AI service right onto the Chrome toolbar icon (`highest`, `session`, or `weekly`).
+- **Get Smart Alerts Before You Hit Limits:** Turn on notifications at `50%`, `80%`, `100%` (or custom percentages), reset alerts, monthly budget warnings, and overnight quiet hours so you aren't disturbed at night.
+- **Track Monthly Spend & History:** View 7-day, 30-day, or 90-day usage sparklines and estimated monthly spend (with editable plan cost overrides), and export your history as **CSV** or **JSON**.
+- **Customize Your View:** Show or hide individual service tabs, switch between Dark and Light mode, use keyboard shortcuts (`1`–`4`, `R` to refresh, `T` for theme), and back up or restore your settings as JSON.
+- **100% Private & Local:** Everything stays on your device in Chrome local storage—no external servers or tracking.
+
 ## Features
 
 - **Claude** — session & weekly limits, Sonnet/Opus weekly utilization, plan type, reset times, extra charges, multi-org selector
