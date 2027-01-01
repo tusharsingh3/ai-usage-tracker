@@ -142,6 +142,22 @@ describe('sender authorization & settings validation (SEC-03, SEC-05)', () => {
 
   it('restricts privileged messages strictly to extension pages', () => {
     assert.equal(shared.isAllowedMessageSender({ id: extId, url: `${extOrigin}popup.html` }, extId, extOrigin), true);
+    assert.equal(
+      shared.isAllowedMessageSender(
+        { id: extId, url: `${extOrigin}options.html`, tab: { id: 7, url: `${extOrigin}options.html` } },
+        extId,
+        extOrigin
+      ),
+      true
+    );
+    assert.equal(
+      shared.isAllowedMessageSender(
+        { id: extId, url: 'https://claude.ai/chat', tab: { id: 3, url: 'https://claude.ai/chat' } },
+        extId,
+        extOrigin
+      ),
+      false
+    );
     assert.equal(shared.isAllowedMessageSender({ id: extId, tab: { url: 'https://claude.ai/' } }, extId, extOrigin), false);
     assert.equal(shared.isAllowedMessageSender({ id: 'other', url: `${extOrigin}popup.html` }, extId, extOrigin), false);
   });
@@ -199,6 +215,24 @@ describe('roadmap: spend estimation, custom thresholds, provider registry', () =
       copilot: { plan: { type: 'Pro' }, spend: { amount: 2.25 } },
     }, { showChatGPT: true, showCodex: true, showCopilot: true });
     assert.equal(spend.total, 57.75);
+  });
+
+  it('applies ChatGPT/Codex override when ChatGPT is hidden or override is $0', () => {
+    const hiddenChatGpt = shared.estimateMonthlySpend({
+      claude: { plan: { type: 'Free' } },
+      codex: { plan: { type: 'Pro' } },
+    }, { showChatGPT: false, showCodex: true, showCopilot: false, customPlanCosts: { chatgpt: 15 } });
+    assert.equal(hiddenChatGpt.breakdown.codex.baseCost, 15);
+    assert.equal(hiddenChatGpt.total, 15);
+
+    const zeroOverride = shared.estimateMonthlySpend({
+      claude: { plan: { type: 'Free' } },
+      chatgpt: { plan: { type: 'Plus' } },
+      codex: { plan: { type: 'Plus' } },
+    }, { showChatGPT: true, showCodex: true, showCopilot: false, customPlanCosts: { chatgpt: 0 } });
+    assert.equal(zeroOverride.breakdown.chatgpt.baseCost, 0);
+    assert.equal(zeroOverride.breakdown.codex.baseCost, 0);
+    assert.equal(zeroOverride.total, 0);
   });
 
   it('supports custom per-service alert thresholds', () => {

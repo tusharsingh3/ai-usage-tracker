@@ -34,7 +34,9 @@ if (existsSync(zipPath)) rmSync(zipPath);
 
 for (const entry of RUNTIME_ENTRIES) {
   const src = join(root, entry);
-  if (!existsSync(src)) continue;
+  if (!existsSync(src)) {
+    throw new Error(`Missing required runtime entry for package: ${entry}`);
+  }
   cpSync(src, join(stageDir, entry), { recursive: true });
 }
 

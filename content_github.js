@@ -103,8 +103,8 @@
     return null;
   }
 
-  function detectSeats(root) {
-    const t = root.innerText || '';
+  function detectSeats(rootText) {
+    const t = typeof rootText === 'string' ? rootText : (rootText?.innerText || '');
     let m;
     if ((m = t.match(/(\d[\d,]*)\s*\/\s*(\d[\d,]*)\s*seats?/i))) {
       const used = stripCommas(m[1]);
@@ -123,8 +123,8 @@
     return null;
   }
 
-  function detectAiCredits(root) {
-    const text = root.innerText || '';
+  function detectAiCredits(rootText) {
+    const text = typeof rootText === 'string' ? rootText : (rootText?.innerText || '');
     const m = text.match(/(\d[\d,]*)\s*\/\s*(\d[\d,]*)\s+AI\s+credits/i)
       || text.match(/(\d[\d,]*)\s+of\s+(\d[\d,]*)\s+AI\s+credits/i);
     if (!m) return null;
@@ -170,12 +170,13 @@
     const root = getScopedRoot();
     if (!root) return null;
 
+    const rootText = root.innerText || '';
     const planFromDOM = detectPlan(root);
     const { startDate, endDate } = detectBillingDates(root);
     const domPct = detectPct(root);
-    const seats = detectSeats(root);
+    const seats = detectSeats(rootText);
     const spend = detectSpend(root);
-    const aiCredits = detectAiCredits(root);
+    const aiCredits = detectAiCredits(rootText);
 
     const hasMeaningfulData = Boolean(planFromDOM || domPct != null || seats || spend || aiCredits);
     if (!hasMeaningfulData) return null;
@@ -233,7 +234,10 @@
     clearTimeout(observerTimer);
     observerTimer = setTimeout(() => extractUsage(false).catch(() => {}), 750);
   });
-  observer.observe(document.body, { childList: true, subtree: true });
+  const observerRoot = document.body || document.documentElement;
+  if (observerRoot) {
+    observer.observe(observerRoot, { childList: true, subtree: true });
+  }
 
   const intervalId = setInterval(() => {
     if (!isAlive()) { cleanup(); return; }
