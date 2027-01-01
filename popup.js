@@ -666,7 +666,7 @@
 
     if (svc === 'copilot') {
       bodyHtml = buildCopilotBody(usageByService.copilot, historyByService.copilot || []);
-      footerUrl = 'https://github.com/settings/billing/ai_usage';
+      footerUrl = 'https://github.com/settings/billing';
       footerLabel = 'Open Billing';
       refreshLabel = 'Refresh Copilot Data';
     } else if (svc === 'chatgpt' || svc === 'codex') {
@@ -701,7 +701,7 @@
 
     document.getElementById('theme-toggle')?.addEventListener('click', () => {
       const nextTheme = theme === 'light' ? 'dark' : 'light';
-      chrome.storage.local.set({ theme: nextTheme }, () => renderFromStorage());
+      chrome.storage.local.set({ theme: nextTheme });
     });
     document.getElementById('settings-btn')?.addEventListener('click', () => {
       chrome.runtime.openOptionsPage();

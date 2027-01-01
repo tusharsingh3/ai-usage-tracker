@@ -325,9 +325,20 @@
   }
 
   function isExtensionPageSender(sender, extensionOrigin) {
-    if (!sender || sender.tab) return false;
-    if (typeof sender.url !== 'string' || !extensionOrigin) return false;
-    return sender.url.startsWith(extensionOrigin);
+    if (!sender || typeof sender.url !== 'string' || !extensionOrigin) return false;
+    try {
+      const extUrl = new URL(extensionOrigin);
+      const senderUrl = new URL(sender.url);
+      if (senderUrl.protocol !== extUrl.protocol || senderUrl.origin !== extUrl.origin) {
+        return false;
+      }
+      if (typeof sender.origin === 'string' && sender.origin !== extUrl.origin) {
+        return false;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   function isAllowedMessageSender(sender, extensionId, extensionOrigin, service = null) {
@@ -515,7 +526,14 @@
     const breakdown = {};
     let total = 0;
 
-    // Track ChatGPT/Codex shared subscription once if both share the same plan cost
+    // Resolve shared ChatGPT/Codex subscription base cost once (including explicit $0 overrides
+    // and when only one of the two tabs is visible)
+    const hasCustomChatGPT = Object.prototype.hasOwnProperty.call(customCosts, 'chatgpt')
+      && customCosts.chatgpt !== '' && customCosts.chatgpt != null
+      && Number.isFinite(Number(customCosts.chatgpt));
+    const hasCustomCodex = Object.prototype.hasOwnProperty.call(customCosts, 'codex')
+      && customCosts.codex !== '' && customCosts.codex != null
+      && Number.isFinite(Number(customCosts.codex));
     let openAiBaseCounted = false;
 
     for (const service of SERVICE_IDS) {
@@ -527,19 +545,27 @@
       const planType = payload?.plan?.type || 'Free';
       const defaultCost = DEFAULT_PLAN_COSTS[service]?.[planType] ?? 0;
 
-      let baseCost = 0;
-      if (Object.prototype.hasOwnProperty.call(customCosts, service) && Number.isFinite(Number(customCosts[service]))) {
-        baseCost = Number(customCosts[service]);
-      } else {
-        baseCost = defaultCost;
-      }
-
+      let baseCost = defaultCost;
       if (service === 'chatgpt' || service === 'codex') {
-        if (openAiBaseCounted && !Object.prototype.hasOwnProperty.call(customCosts, service)) {
+        if (openAiBaseCounted) {
           baseCost = 0;
-        } else if (baseCost > 0) {
+        } else if (service === 'codex' && hasCustomCodex) {
+          baseCost = Number(customCosts.codex);
           openAiBaseCounted = true;
+        } else if (hasCustomChatGPT) {
+          baseCost = Number(customCosts.chatgpt);
+          openAiBaseCounted = true;
+        } else if (service === 'chatgpt' && hasCustomCodex) {
+          baseCost = Number(customCosts.codex);
+          openAiBaseCounted = true;
+        } else {
+          baseCost = defaultCost;
+          if (baseCost > 0) openAiBaseCounted = true;
         }
+      } else if (Object.prototype.hasOwnProperty.call(customCosts, service)
+        && customCosts[service] !== '' && customCosts[service] != null
+        && Number.isFinite(Number(customCosts[service]))) {
+        baseCost = Number(customCosts[service]);
       }
 
       let overage = 0;

@@ -156,10 +156,9 @@
     const inBackoff = !force && now < nextAllowedFetchTime;
     const inCooldown = !force && (now - lastApiFetchTime <= API_COOLDOWN_MS);
 
-    // During cooldown or auth backoff, return cached API payload without running
+    // During cooldown or auth backoff, return cached payload without running
     // expensive DOM scans or clobbering API data while Claude streams responses.
     if (inBackoff || inCooldown) {
-      if (lastSent?.source === 'api') return lastSent;
       return lastSent;
     }
 
@@ -238,7 +237,10 @@
     clearTimeout(observerTimer);
     observerTimer = setTimeout(() => extractUsage(false).catch(() => {}), 750);
   });
-  observer.observe(document.body, { childList: true, subtree: true });
+  const observerRoot = document.body || document.documentElement;
+  if (observerRoot) {
+    observer.observe(observerRoot, { childList: true, subtree: true });
+  }
 
   const intervalId = setInterval(() => {
     if (!isAlive()) { cleanup(); return; }

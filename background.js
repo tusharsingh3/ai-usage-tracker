@@ -21,10 +21,15 @@ const {
   pruneAndDownsampleHistory,
   isAllowedMessageSender,
   isValidUsagePayload,
+  validateImportedSettings,
   getThresholdsForService,
   estimateMonthlySpend,
   createStorageQueue,
 } = globalThis.AIUsageShared;
+
+const FETCH_TIMEOUT_MS = 10_000;
+let applyingSyncUpdate = false;
+let syncOutTimer = null;
 
 const ENABLE_AUTO_FETCH = true;
 const storageQueue = createStorageQueue();
@@ -39,8 +44,27 @@ let hydrationPromise = null;
 
 function storageGet(keys) {
   return new Promise((resolve) => {
-    chrome.storage.local.get(keys, (data) => resolve(data || {}));
+    chrome.storage.local.get(keys, (data) => {
+      if (chrome.runtime?.lastError) {
+        console.debug('[AI Usage Tracker] storageGet error:', chrome.runtime.lastError.message);
+        resolve({});
+        return;
+      }
+      resolve(data || {});
+    });
   });
+}
+
+async function fetchWithTimeout(url, options = {}) {
+  const signal = options.signal || (typeof AbortSignal?.timeout === 'function'
+    ? AbortSignal.timeout(FETCH_TIMEOUT_MS)
+    : undefined);
+  return fetch(url, { ...options, ...(signal ? { signal } : {}) });
+}
+
+function isJsonResponse(response) {
+  const contentType = response?.headers?.get?.('content-type') || '';
+  return contentType.includes('json');
 }
 
 function storageSet(items) {
@@ -145,31 +169,9 @@ function getServicePct(service, payload, badgeMetric = 'highest') {
 
 function ensureHydrated() {
   if (hydrationPromise) return hydrationPromise;
-  hydrationPromise = storageQueue(async () => {
-    const data = await storageGet(['usageByService', 'usage', 'copilotUsage', 'schemaVersion']);
-    const stored = data.usageByService && typeof data.usageByService === 'object' ? data.usageByService : {};
-    const cleanedClaude = stripDebugOrg(stored.claude || data.usage || null);
-    const cleanedCopilot = stored.copilot || data.copilotUsage || null;
-
-    usageByService = {
-      claude: cleanedClaude,
-      chatgpt: stored.chatgpt || null,
-      codex: stored.codex || null,
-      copilot: cleanedCopilot,
-    };
-
-    const patch = {};
-    const needsMigration = (data.schemaVersion || 0) < 3
-      || Boolean(stored.claude?.debug_org)
-      || Boolean(data.usage?.debug_org);
-
-    if (needsMigration) {
-      patch.usageByService = usageByService;
-      patch.schemaVersion = 3;
-      if (cleanedClaude) patch.usage = cleanedClaude;
-      if (cleanedCopilot) patch.copilotUsage = cleanedCopilot;
-      await storageSet(patch);
-    }
+  hydrationPromise = storageQueue(() => ensureHydratedLocked()).catch((err) => {
+    hydrationPromise = null;
+    throw err;
   });
   return hydrationPromise;
 }
@@ -241,6 +243,7 @@ async function maybeNotifyLocked(service, payload) {
     80: data.notify80 !== false,
     100: data.notify100 !== false,
   };
+  const hasCustomThresholds = Array.isArray(data.customThresholds) && data.customThresholds.length > 0;
   const thresholds = getThresholdsForService(service, data);
   const muted = data.quietHoursEnabled === true && isWithinQuietHours(data.quietHoursStart, data.quietHoursEnd);
 
@@ -278,15 +281,17 @@ async function maybeNotifyLocked(service, payload) {
 
     for (const threshold of thresholds) {
       const flag = `p${threshold}`;
-      const isEnabled = Object.prototype.hasOwnProperty.call(enabledDefaults, threshold)
-        ? enabledDefaults[threshold]
-        : true;
+      const isEnabled = hasCustomThresholds
+        ? true
+        : (Object.prototype.hasOwnProperty.call(enabledDefaults, threshold)
+          ? enabledDefaults[threshold]
+          : true);
       if (pct >= threshold && !existing[flag]) {
         if (!muted && isEnabled) {
           const resetText = formatToolbarTime(resetsAt);
           const notifId = `${service}-${key}-${threshold}`;
           await clearNotification(notifId);
-          await createNotification(`${notifId}-${Date.now()}`, {
+          await createNotification(notifId, {
             type: 'basic',
             iconUrl: 'icons/icon48.png',
             title: `${SERVICE_LABELS[service]} ${label}: ${threshold}% crossed`,
@@ -324,16 +329,16 @@ async function maybeNotifyBudgetLocked() {
   const monthKey = new Date().toISOString().slice(0, 7);
   const alertState = settings.budgetAlertState || {};
 
-  if (spend.total >= budget && alertState.monthKey !== monthKey) {
-    if (!muted) {
-      await createNotification(`budget-alert-${monthKey}-${Date.now()}`, {
-        type: 'basic',
-        iconUrl: 'icons/icon48.png',
-        title: 'AI Usage Tracker — Monthly Budget Reached',
-        message: `Estimated monthly AI spend ($${spend.total.toFixed(2)}) reached your $${budget.toFixed(2)} budget.`,
-      });
+  if (spend.total >= budget && alertState.monthKey !== monthKey && !muted) {
+    const res = await createNotification(`budget-alert-${monthKey}`, {
+      type: 'basic',
+      iconUrl: 'icons/icon48.png',
+      title: 'AI Usage Tracker — Monthly Budget Reached',
+      message: `Estimated monthly AI spend ($${spend.total.toFixed(2)}) reached your $${budget.toFixed(2)} budget.`,
+    });
+    if (res.ok) {
+      await storageSet({ budgetAlertState: { monthKey, lastTotal: spend.total } });
     }
-    await storageSet({ budgetAlertState: { monthKey, lastTotal: spend.total } });
   }
 }
 
@@ -379,12 +384,24 @@ function handleServiceUsageUpdate(service, payload) {
 async function ensureHydratedLocked() {
   const data = await storageGet(['usageByService', 'usage', 'copilotUsage', 'schemaVersion']);
   const stored = data.usageByService && typeof data.usageByService === 'object' ? data.usageByService : {};
+  const cleanedClaude = stripDebugOrg(usageByService.claude || stored.claude || data.usage || null);
+  const cleanedCopilot = usageByService.copilot || stored.copilot || data.copilotUsage || null;
   usageByService = {
-    claude: stripDebugOrg(usageByService.claude || stored.claude || data.usage || null),
+    claude: cleanedClaude,
     chatgpt: usageByService.chatgpt || stored.chatgpt || null,
     codex: usageByService.codex || stored.codex || null,
-    copilot: usageByService.copilot || stored.copilot || data.copilotUsage || null,
+    copilot: cleanedCopilot,
   };
+
+  const needsMigration = (data.schemaVersion || 0) < 3
+    || Boolean(stored.claude?.debug_org)
+    || Boolean(data.usage?.debug_org);
+  if (needsMigration) {
+    const patch = { usageByService, schemaVersion: 3 };
+    if (cleanedClaude) patch.usage = cleanedClaude;
+    if (cleanedCopilot) patch.copilotUsage = cleanedCopilot;
+    await storageSet(patch);
+  }
 }
 
 function applyRefreshAlarm(minutes) {
@@ -406,10 +423,10 @@ async function ensureRefreshAlarm() {
 
 async function fetchClaudeUsage() {
   try {
-    const orgsResponse = await fetch('https://claude.ai/api/organizations', {
+    const orgsResponse = await fetchWithTimeout('https://claude.ai/api/organizations', {
       credentials: 'include',
     });
-    if (!orgsResponse.ok) return null;
+    if (!orgsResponse.ok || !isJsonResponse(orgsResponse)) return null;
     const orgs = await orgsResponse.json();
     const { claudePreferredOrgId } = await storageGet(['claudePreferredOrgId']);
     const selected = selectClaudeOrgAndPlan(orgs, claudePreferredOrgId || null);
@@ -418,11 +435,11 @@ async function fetchClaudeUsage() {
     const { orgId, orgName, plan, allOrgs } = selected;
     await storageSet({ claudeOrgs: allOrgs });
 
-    const usageResponse = await fetch(
+    const usageResponse = await fetchWithTimeout(
       `https://claude.ai/api/organizations/${encodeURIComponent(orgId)}/usage`,
       { credentials: 'include' }
     );
-    if (!usageResponse.ok) return null;
+    if (!usageResponse.ok || !isJsonResponse(usageResponse)) return null;
     const usageData = await usageResponse.json();
     if (!usageData || typeof usageData !== 'object') return null;
 
@@ -475,8 +492,11 @@ function normalizeOpenAIWindow(windowData, fallbackLabel) {
       const d = new Date(rawReset);
       if (!Number.isNaN(d.getTime())) resetsAt = d.toISOString();
     }
-  } else if (toFinitePct(windowData.reset_after_seconds) != null) {
-    resetsAt = new Date(Date.now() + Number(windowData.reset_after_seconds) * 1000).toISOString();
+  } else {
+    const resetAfter = toFinitePct(windowData.reset_after_seconds);
+    if (resetAfter != null && resetAfter > 0) {
+      resetsAt = new Date(Date.now() + resetAfter * 1000).toISOString();
+    }
   }
 
   return {
@@ -506,15 +526,14 @@ function readOpenAIWorkspace(session) {
 
 async function fetchOpenAIBackground() {
   try {
-    const sessionResp = await fetch('https://chatgpt.com/api/auth/session', { credentials: 'include' });
+    const sessionResp = await fetchWithTimeout('https://chatgpt.com/api/auth/session', { credentials: 'include' });
     if (sessionResp.status === 401 || sessionResp.status === 403) {
       return { loginRequired: true, chatgpt: null, codex: null };
     }
     if (!sessionResp.ok) {
       return { transientError: true, status: sessionResp.status };
     }
-    const contentType = sessionResp.headers.get('content-type') || '';
-    if (!contentType.includes('json')) {
+    if (!isJsonResponse(sessionResp)) {
       return { transientError: true };
     }
     const session = await sessionResp.json();
@@ -526,12 +545,12 @@ async function fetchOpenAIBackground() {
     const accountId = session?.account?.id || session?.user?.account_id;
     if (accountId) headers['chatgpt-account-id'] = accountId;
 
-    const usageResp = await fetch('https://chatgpt.com/backend-api/wham/usage', {
+    const usageResp = await fetchWithTimeout('https://chatgpt.com/backend-api/wham/usage', {
       credentials: 'include',
       headers,
     });
     let codexPayload = null;
-    if (usageResp.ok) {
+    if (usageResp.ok && isJsonResponse(usageResp)) {
       const usageData = await usageResp.json();
       const rateLimit = usageData?.rate_limit || usageData?.rate_limits || usageData?.limits || {};
       const sessionWindow = normalizeOpenAIWindow(
@@ -616,15 +635,16 @@ async function refreshService(service) {
     if (!bg.transientError) {
       if (bg.codex) await handleServiceUsageUpdate('codex', bg.codex);
       if (bg.chatgpt) await handleServiceUsageUpdate('chatgpt', bg.chatgpt);
-      // Also request DOM quota refresh if a tab is open
-      sendRefreshToTab('https://chatgpt.com/*', { type: 'REQUEST_OPENAI_REFRESH', force: true }).catch(() => {});
       return { success: Boolean(service === 'codex' ? bg.codex : bg.chatgpt), payload: bg[service] };
     }
     // Fallback to open tab if background hit a transient error
     return sendRefreshToTab('https://chatgpt.com/*', { type: 'REQUEST_OPENAI_REFRESH', force: true });
   }
   if (service === 'copilot') {
-    return sendRefreshToTab('https://github.com/settings/*', { type: 'REQUEST_COPILOT_REFRESH', force: true });
+    return sendRefreshToTab(
+      ['https://github.com/settings/billing*', 'https://github.com/settings/copilot*'],
+      { type: 'REQUEST_COPILOT_REFRESH', force: true }
+    );
   }
   return { success: false, error: 'UNKNOWN_SERVICE' };
 }
@@ -637,19 +657,63 @@ async function refreshEnabledServices() {
   await Promise.allSettled(services.map(refreshService));
 }
 
-async function syncSettingsIfEnabled(changes) {
-  if (!chrome.storage?.sync) return;
+async function hydrateSettingsFromSync() {
+  if (!chrome.storage?.sync?.get) return;
   const { storageSyncEnabled } = await storageGet(['storageSyncEnabled']);
   if (!storageSyncEnabled) return;
-  const toSync = {};
-  for (const key of SETTINGS_KEYS) {
-    if (Object.prototype.hasOwnProperty.call(changes, key)) {
-      toSync[key] = changes[key].newValue;
+  const synced = await new Promise((resolve) => {
+    chrome.storage.sync.get(['aiUsageSettings'], (data) => {
+      if (chrome.runtime?.lastError) {
+        console.debug('[AI Usage Tracker] sync read error:', chrome.runtime.lastError.message);
+        resolve(null);
+        return;
+      }
+      resolve(data?.aiUsageSettings || null);
+    });
+  });
+  if (!synced || typeof synced !== 'object') return;
+  const result = validateImportedSettings(synced);
+  if (!result.valid || Object.keys(result.settings).length === 0) return;
+  applyingSyncUpdate = true;
+  try {
+    await storageSet(result.settings);
+  } finally {
+    applyingSyncUpdate = false;
+  }
+}
+
+async function syncSettingsIfEnabled(changes) {
+  if (!chrome.storage?.sync?.set || applyingSyncUpdate) return;
+  const hasSettingsChange = SETTINGS_KEYS.some((key) =>
+    Object.prototype.hasOwnProperty.call(changes, key)
+  );
+  if (!hasSettingsChange && !Object.prototype.hasOwnProperty.call(changes, 'storageSyncEnabled')) {
+    return;
+  }
+  const { storageSyncEnabled } = await storageGet(['storageSyncEnabled']);
+  if (!storageSyncEnabled) return;
+
+  if (syncOutTimer) clearTimeout(syncOutTimer);
+  syncOutTimer = setTimeout(async () => {
+    syncOutTimer = null;
+    try {
+      const snapshot = await storageGet(SETTINGS_KEYS);
+      const toSync = {};
+      for (const key of SETTINGS_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(snapshot, key) && snapshot[key] !== undefined) {
+          toSync[key] = snapshot[key];
+        }
+      }
+      if (Object.keys(toSync).length === 0) return;
+      chrome.storage.sync.set({ aiUsageSettings: toSync }, () => {
+        if (chrome.runtime?.lastError) {
+          console.debug('[AI Usage Tracker] sync write error:', chrome.runtime.lastError.message);
+        }
+      });
+    } catch (err) {
+      console.debug('[AI Usage Tracker] sync snapshot error:', err);
     }
-  }
-  if (Object.keys(toSync).length > 0) {
-    chrome.storage.sync.set({ aiUsageSettings: toSync }, () => {});
-  }
+  }, 1500);
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -722,18 +786,30 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 chrome.runtime.onInstalled.addListener(() => {
   if (ENABLE_AUTO_FETCH) ensureRefreshAlarm().catch(() => {});
-  ensureHydrated().then(() => updateBadge()).catch(() => {});
+  ensureHydrated().then(() => hydrateSettingsFromSync()).then(() => updateBadge()).catch(() => {});
 });
 
 chrome.runtime.onStartup.addListener(() => {
   if (ENABLE_AUTO_FETCH) ensureRefreshAlarm().catch(() => {});
-  ensureHydrated().then(() => updateBadge()).catch(() => {});
+  ensureHydrated().then(() => hydrateSettingsFromSync()).then(() => updateBadge()).catch(() => {});
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'sync') {
+    if (changes.aiUsageSettings?.newValue && !applyingSyncUpdate) {
+      hydrateSettingsFromSync().catch(() => {});
+    }
+    return;
+  }
   if (area !== 'local') return;
+  if (changes.storageSyncEnabled?.newValue === true && !applyingSyncUpdate) {
+    hydrateSettingsFromSync().catch(() => {});
+  }
   if (changes.refreshInterval && ENABLE_AUTO_FETCH) {
     applyRefreshAlarm(changes.refreshInterval.newValue || DEFAULT_REFRESH_MINUTES);
+  }
+  if (changes.claudePreferredOrgId && ENABLE_AUTO_FETCH) {
+    refreshService('claude').catch(() => {});
   }
   if (
     changes.badgeService
